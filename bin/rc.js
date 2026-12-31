@@ -18,9 +18,10 @@ import {
   startSpinner,
 } from "../src/ui.js";
 import { executeTool, getGitBranch, startLiveServer, TOOL_SCHEMAS } from "../src/tools.js";
+import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.6.2";
+const VERSION = "0.7.0";
 const CONFIG_DIR = path.join(os.homedir(), ".config", "revilend-code");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 const SESSIONS_DIR = path.join(CONFIG_DIR, "sessions");
@@ -194,12 +195,16 @@ async function startInteractiveTui(cfg, root, opts) {
   let autoYes = Boolean(opts.yes);
   let liveServer = null;
   let activeAbort = null;
+  const mcp = new McpManager();
+  let mcpSummary = { total: 0, online: 0, toolCount: 0, servers: [] };
+  const cleanupMcp = () => mcp.closeAll();
+  process.once("exit", cleanupMcp);
   let sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
 
   const tui = new FullScreenTUI({
     getConfig: () => cfg,
     getShortCwd: () => shortCwd(activeRoot),
-    getMcpCount: () => countMcpServers(activeRoot),
+    getMcpCount: () => mcpSummary.online || countMcpServers(activeRoot),
     listSessions,
     onAbort: () => {
       if (activeAbort) activeAbort.abort();
@@ -306,11 +311,25 @@ async function startInteractiveTui(cfg, root, opts) {
         return;
       }
       if (cmd === "/mcp") {
-        const n = countMcpServers(activeRoot);
-        tui.addMessage({
-          role: "system",
-          text: n > 0 ? `${n} ta MCP server topildi.` : "MCP server sozlanmagan (.mcp.json yarating).",
-        });
+        if (arg === "reload" || arg === "connect") {
+          tui.flash("MCP ulanmoqda...", 3000);
+          mcpSummary = await mcp.reload(activeRoot);
+          tui.render();
+        }
+        if (!mcpSummary.total) {
+          tui.addMessage({
+            role: "system",
+            text: "MCP server topilmadi. ~/.config/revilend-code/mcp.json yoki opencode.json ga mcpServers qo'shing, keyin /mcp reload yozing.",
+          });
+        } else {
+          const lines = mcpSummary.servers.map((s) =>
+            `${s.status === "online" ? "●" : "○"} ${s.name} — ${s.status} (${s.toolCount} tool)${s.error ? ` [${s.error}]` : ""}`
+          );
+          tui.addMessage({
+            role: "assistant",
+            text: `MCP (${mcpSummary.online}/${mcpSummary.total} online, ${mcpSummary.toolCount} tool)\n` + lines.join("\n") + "\n\nQayta ulash: /mcp reload",
+          });
+        }
         return;
       }
       if (cmd === "/serve") {
@@ -342,7 +361,8 @@ async function startInteractiveTui(cfg, root, opts) {
       try {
         for (let step = 0; step < 8; step++) {
           if (signal.aborted) break;
-          const data = await callChatCompletion(cfg, apiMessages, TOOL_SCHEMAS, {
+          const allTools = [...TOOL_SCHEMAS, ...mcp.getToolSchemas()];
+          const data = await callChatCompletion(cfg, apiMessages, allTools, {
             disableTools: mode === "ask",
             signal,
           });
@@ -388,7 +408,7 @@ async function startInteractiveTui(cfg, root, opts) {
             const needsConfirm =
               !autoYes &&
               mode === "build" &&
-              (name === "write_file" || name === "edit_file" || name === "run_bash");
+              (name === "write_file" || name === "edit_file" || name === "run_bash" || mcp.hasTool(name));
 
             if (needsConfirm) {
               tui.stopBusy();
@@ -408,13 +428,15 @@ async function startInteractiveTui(cfg, root, opts) {
               tui.startBusy(`${name} bajarilmoqda...`);
             }
 
-            const result = await executeTool(name, rawArgs, {
-              root: activeRoot,
-              planMode: mode === "plan",
-              autoYes: true,
-              theme: getTheme(cfg.theme),
-              ask: async () => "y",
-            });
+            const result = mcp.hasTool(name)
+              ? await mcp.callTool(name, rawArgs)
+              : await executeTool(name, rawArgs, {
+                  root: activeRoot,
+                  planMode: mode === "plan",
+                  autoYes: true,
+                  theme: getTheme(cfg.theme),
+                  ask: async () => "y",
+                });
             tui.addMessage({ role: "tool", ok: !String(result).startsWith("ERROR"), text: `${name} (${String(parsedArgs.path || parsedArgs.command || "").slice(0, 40)})` });
             apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(result).slice(0, 6000) });
           }
@@ -435,6 +457,11 @@ async function startInteractiveTui(cfg, root, opts) {
 
   if (opts.plan) tui.modeIdx = 1;
   tui.start();
+  mcp.reload(activeRoot).then((s) => {
+    mcpSummary = s;
+    if (s.online > 0) tui.flash(`MCP: ${s.online} online (${s.toolCount} tool)`, 3500);
+    else tui.render();
+  });
 
   if (opts.setup) {
     tui.openConnectModal();

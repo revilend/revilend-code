@@ -136,7 +136,7 @@ export async function fetchModels(cfg) {
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.6.2" };
+    const headers = { "User-Agent": "revilend-code/0.7.0" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -196,7 +196,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.6.2",
+    "User-Agent": "revilend-code/0.7.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
