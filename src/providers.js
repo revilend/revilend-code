@@ -136,7 +136,7 @@ export async function fetchModels(cfg) {
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.7.0" };
+    const headers = { "User-Agent": "revilend-code/0.9.2" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -196,7 +196,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.7.0",
+    "User-Agent": "revilend-code/0.9.2",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -234,4 +234,162 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
     throw new Error(`HTTP ${res.status}: ${detail}`);
   }
   return JSON.parse(text);
+}
+
+
+export async function streamChatCompletion(cfg, messages, tools, options = {}, callbacks = {}) {
+  const baseUrl = String(cfg.baseUrl || "").replace(/\/+$/, "");
+  if (!baseUrl) throw new Error("baseUrl sozlanmagan. /connect orqali kiriting.");
+
+  const isLocal = cfg.provider === "ollama" || cfg.provider === "lmstudio";
+  const apiKey = resolveApiKey(cfg);
+  if (!apiKey && !isLocal) {
+    throw new Error(`API key topilmadi (${cfg.provider}). /connect buyrug'i bilan kiriting.`);
+  }
+
+  const headers = {
+    "Content-Type": "application/json",
+    "Accept": "text/event-stream",
+    "User-Agent": "revilend-code/0.9.2",
+  };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  if (baseUrl.includes("openrouter.ai")) {
+    headers["HTTP-Referer"] = "https://revilend.uz";
+    headers["X-Title"] = "revilend-code";
+  }
+
+  const payload = {
+    model: cfg.model,
+    messages,
+    temperature: 0.2,
+    stream: true,
+  };
+  if (tools && tools.length && !options.disableTools) {
+    payload.tools = tools;
+    payload.tool_choice = "auto";
+  }
+
+  const res = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    let detail = text.slice(0, 260).replace(/\s+/g, " ").trim();
+    try {
+      const parsed = JSON.parse(text);
+      detail = parsed?.error?.message || parsed?.message || detail;
+    } catch {}
+    if (res.status === 401) {
+      throw new Error(`API kalit yaroqsiz (401: ${detail}). Yangi kalitni /connect orqali kiriting.`);
+    }
+    throw new Error(`HTTP ${res.status}: ${detail}`);
+  }
+
+  const ct = String(res.headers.get("content-type") || "");
+  if (!ct.includes("event-stream") || !res.body) {
+    const json = await res.json();
+    const m = json.choices?.[0]?.message || {};
+    const r = m.reasoning_content || m.reasoning || "";
+    const c = m.content || "";
+    if (r && callbacks.onReasoning) callbacks.onReasoning(r);
+    if (c && callbacks.onContent) callbacks.onContent(c);
+    return { content: c, reasoning: r, tool_calls: m.tool_calls || [], usage: json.usage || null };
+  }
+
+  const reader = res.body.getReader();
+  const dec = new TextDecoder("utf8");
+  let sseBuf = "";
+  let content = "";
+  let reasoning = "";
+  let usage = null;
+  let inThinkTag = false;
+  const toolMap = new Map();
+
+  const emitContentChunk = (txt) => {
+    if (!txt) return;
+    let remaining = txt;
+    while (remaining) {
+      if (!inThinkTag) {
+        const sIdx = remaining.indexOf("<think>");
+        if (sIdx === -1) {
+          content += remaining;
+          if (callbacks.onContent) callbacks.onContent(remaining);
+          break;
+        }
+        if (sIdx > 0) {
+          const before = remaining.slice(0, sIdx);
+          content += before;
+          if (callbacks.onContent) callbacks.onContent(before);
+        }
+        inThinkTag = true;
+        remaining = remaining.slice(sIdx + 7);
+      } else {
+        const eIdx = remaining.indexOf("</think>");
+        if (eIdx === -1) {
+          reasoning += remaining;
+          if (callbacks.onReasoning) callbacks.onReasoning(remaining);
+          break;
+        }
+        if (eIdx > 0) {
+          const thinkPart = remaining.slice(0, eIdx);
+          reasoning += thinkPart;
+          if (callbacks.onReasoning) callbacks.onReasoning(thinkPart);
+        }
+        inThinkTag = false;
+        remaining = remaining.slice(eIdx + 8);
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    sseBuf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = sseBuf.indexOf("\n")) !== -1) {
+      const line = sseBuf.slice(0, nl).trim();
+      sseBuf = sseBuf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === "[DONE]") continue;
+      let chunk;
+      try {
+        chunk = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (chunk.usage) usage = chunk.usage;
+      const delta = chunk.choices?.[0]?.delta;
+      if (!delta) continue;
+      const rChunk = delta.reasoning_content || delta.reasoning || "";
+      if (rChunk) {
+        reasoning += rChunk;
+        if (callbacks.onReasoning) callbacks.onReasoning(rChunk);
+      }
+      if (delta.content) emitContentChunk(delta.content);
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0;
+          if (!toolMap.has(idx)) {
+            toolMap.set(idx, { id: tc.id || `call_${idx}`, type: "function", function: { name: "", arguments: "" } });
+          }
+          const entry = toolMap.get(idx);
+          if (tc.id) entry.id = tc.id;
+          if (tc.function?.name) entry.function.name += tc.function.name;
+          if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
+        }
+      }
+    }
+  }
+
+  return {
+    content,
+    reasoning,
+    tool_calls: [...toolMap.values()],
+    usage,
+  };
 }

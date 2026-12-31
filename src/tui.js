@@ -80,6 +80,69 @@ export function formatCost(usd) {
   return `$${val.toFixed(2)}`;
 }
 
+
+function styleInlineMd(line, theme) {
+  let out = String(line || "");
+  // Inline `code`
+  out = out.replace(/`([^`]+)`/g, (_, c) => `${theme.surface}${theme.primarySoft} ${c} ${RST}${theme.text}`);
+  // **bold**
+  out = out.replace(/\*\*([^*]+)\*\*/g, (_, b) => `${BOLD}${theme.text}${b}${RST}${theme.text}`);
+  // *italic* (avoid touching lone multiplication like 2*2)
+  out = out.replace(/(^|\s)\*([^\s*][^*]*?)\*(?=\s|$|[.,!?:;])/g, (_, pre, it) => `${pre}\x1b[3m${theme.text}${it}${RST}${theme.text}`);
+  return out;
+}
+
+function renderMdBlock(text, width, theme) {
+  const out = [];
+  const rawLines = String(text || "").split(/\r?\n/);
+  let inCode = false;
+  for (const raw of rawLines) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("```")) {
+      inCode = !inCode;
+      if (inCode) {
+        const lang = trimmed.slice(3).trim();
+        const tag = lang ? ` ${lang} ` : "";
+        const fill = Math.max(2, width - 2 - tag.length);
+        out.push(`  ${theme.border}╭─${theme.accent}${tag}${theme.border}${"─".repeat(fill)}╮${RST}`);
+      } else {
+        out.push(`  ${theme.border}╰${"─".repeat(Math.max(2, width - 1))}╯${RST}`);
+      }
+      continue;
+    }
+    if (inCode) {
+      const code = truncPlain(raw, Math.max(8, width - 4));
+      out.push(`  ${theme.border}│${RST} ${theme.primarySoft}${code}${RST}`);
+      continue;
+    }
+    if (/^#{1,3}\s+/.test(trimmed)) {
+      const h = trimmed.replace(/^#{1,3}\s+/, "");
+      for (const l of wrapWords(h, width)) {
+        out.push(`  ${BOLD}${theme.primary}${l}${RST}`);
+      }
+      continue;
+    }
+    if (/^[-*]\s+/.test(trimmed)) {
+      const itemText = trimmed.replace(/^[-*]\s+/, "");
+      const wrapped = wrapWords(itemText, Math.max(10, width - 2));
+      wrapped.forEach((wl, idx) => {
+        const lead = idx === 0 ? `${theme.primary}•${RST} ` : "  ";
+        out.push(`  ${lead}${theme.text}${styleInlineMd(wl, theme)}${RST}`);
+      });
+      continue;
+    }
+    if (!trimmed) {
+      out.push("");
+      continue;
+    }
+    // Wrap plain text with ** stripped for accurate column widths, then re-wrap smartly if needed
+    for (const wl of wrapWords(raw, width)) {
+      out.push(`  ${theme.text}${styleInlineMd(wl, theme)}${RST}`);
+    }
+  }
+  return out;
+}
+
 export const SLASH_COMMANDS = [
   { cmd: "/models", desc: "Switch AI model (live search)" },
   { cmd: "/themes", desc: "Switch UI color theme" },
@@ -93,6 +156,7 @@ export const SLASH_COMMANDS = [
   { cmd: "/git", desc: "Show git status" },
   { cmd: "/mcp", desc: "List MCP server configs" },
   { cmd: "/serve", desc: "Start Termux live preview" },
+  { cmd: "/think", desc: "Toggle live thinking trace" },
   { cmd: "/stats", desc: "Tokens, cost & context meter" },
   { cmd: "/status", desc: "Show active config & dir" },
   { cmd: "/help", desc: "Keyboard shortcuts & help" },
@@ -175,6 +239,8 @@ export class FullScreenTUI {
     this.dataHandler = (buf) => this.onKey(buf);
     this.statusFlash = "";
     this.lastEscAt = 0;
+    this.thinkExpanded = false;
+    this.questionState = null;
     this.usage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
     this.statusFlashTimer = null;
   }
@@ -229,9 +295,28 @@ export class FullScreenTUI {
     this.render();
   }
 
+  upsertMessage(id, msg) {
+    const existing = this.messages.find((m) => m.id === id);
+    if (existing) {
+      Object.assign(existing, msg);
+    } else {
+      this.messages.push({ id, ...msg });
+    }
+    this.scrollOffset = 0;
+    this.render();
+  }
+
   askConfirm(label, detail) {
     return new Promise((resolve) => {
       this.confirmState = { label, detail, resolve };
+      this.render();
+    });
+  }
+
+  askQuestion(question, options = []) {
+    return new Promise((resolve) => {
+      const list = (Array.isArray(options) ? options : []).slice(0, 5);
+      this.questionState = { question, options: list, idx: 0, resolve };
       this.render();
     });
   }
@@ -266,10 +351,14 @@ export class FullScreenTUI {
 
   getFilteredCommands() {
     const q = this.input.trim().toLowerCase();
-    if (!q.startsWith("/")) return SLASH_COMMANDS;
-    return SLASH_COMMANDS.filter(
-      (c) => c.cmd.toLowerCase().includes(q) || c.desc.toLowerCase().includes(q.slice(1))
+    if (!q.startsWith("/") || q === "/") return SLASH_COMMANDS;
+    const bare = q.slice(1);
+    const prefix = SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().startsWith(q));
+    const sub = SLASH_COMMANDS.filter(
+      (c) => !prefix.includes(c) && c.cmd.toLowerCase().includes(bare)
     );
+    if (prefix.length || sub.length) return [...prefix, ...sub];
+    return SLASH_COMMANDS.filter((c) => c.desc.toLowerCase().includes(bare));
   }
 
   openModelsModal() {
@@ -367,6 +456,46 @@ export class FullScreenTUI {
   async onKey(buf) {
     const s = buf.toString("utf8");
 
+    // 0. Interactive Questions overlay (OpenCode-style)
+    if (this.questionState) {
+      const qs = this.questionState;
+      const n = qs.options.length;
+      if (s === "\x1b[A" && n) {
+        qs.idx = (qs.idx - 1 + n) % n;
+        this.render();
+        return;
+      }
+      if (s === "\x1b[B" && n) {
+        qs.idx = (qs.idx + 1) % n;
+        this.render();
+        return;
+      }
+      if (/^[1-5]$/.test(s)) {
+        const i = Number(s) - 1;
+        if (i >= 0 && i < n) {
+          const picked = qs.options[i];
+          this.questionState = null;
+          qs.resolve(picked);
+          this.render();
+          return;
+        }
+      }
+      if (s === "\r" || s === "\n") {
+        const picked = qs.options[qs.idx] || "";
+        this.questionState = null;
+        qs.resolve(picked);
+        this.render();
+        return;
+      }
+      if (s === "\x1b" || s === "\x03") {
+        this.questionState = null;
+        qs.resolve(null);
+        this.render();
+        return;
+      }
+      return;
+    }
+
     // 1. Inline confirmation overlay
     if (this.confirmState) {
       const ch = s.toLowerCase();
@@ -461,6 +590,12 @@ export class FullScreenTUI {
       }
       this.paletteIdx = 0;
       this.render();
+      return;
+    }
+    // Ctrl+T expands/collapses thought blocks (+ 1 thought / - Thought)
+    if (s === "\x14") {
+      this.thinkExpanded = !this.thinkExpanded;
+      this.flash(`Thoughts: ${this.thinkExpanded ? "expanded" : "collapsed"}`, 1600);
       return;
     }
     // Ctrl+L clears chat
@@ -789,7 +924,7 @@ export class FullScreenTUI {
       const ph = truncPlain("Xabar yozing... (/ menyu)", contentW - 4);
       inputLine = `${BOLD}${modeColor}›${RST} ${modeColor}█${RST}${theme.sub}${ph}${RST}`;
     } else if (this.busy) {
-      const dots = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+      const dots = ["▖", "▘", "▝", "▗", "▖", "▘", "▝", "▗"];
       const escTip = contentW >= 28 ? " · esc×2" : "";
       const label = truncPlain(this.busyLabel, Math.max(6, contentW - 2 - escTip.length));
       inputLine = `${theme.primary}${dots[this.busyFrame]} ${label}${RST}${theme.sub}${escTip}${RST}`;
@@ -859,10 +994,39 @@ export class FullScreenTUI {
           const pad = Math.max(0, boxW - 4 - l.length);
           lines.push(` ${theme.surface}${theme.primary}┃${RST}${theme.surface} ${BOLD}${theme.text}${l}${RST}${theme.surface}${" ".repeat(pad)} ${RST}`);
         }
+      } else if (msg.role === "thinking") {
+        const body = String(msg.text || "").trim();
+        if (!body) continue;
+        const msStr = msg.ms ? ` · ${msg.ms}ms` : "";
+        const expanded = this.thinkExpanded || msg.live;
+        if (!expanded) {
+          lines.push(`  ${theme.sub}${DIM}+ 1 thought${msStr}  (ctrl+t)${RST}`);
+        } else {
+          lines.push(`  ${theme.sub}${DIM}- Thought${msStr}${msg.live ? "..." : ""}${RST}`);
+          const wrapped = wrapWords(body, textW - 2);
+          const cap = msg.live ? wrapped.slice(-6) : wrapped.slice(0, 10);
+          for (const l of cap) {
+            lines.push(`  ${theme.border}┊${RST} ${DIM}${theme.sub}${l}${RST}`);
+          }
+        }
+      } else if (msg.role === "code") {
+        const title = ` ${truncPlain(msg.title || "code", boxW - 8)} `;
+        const fill = Math.max(2, boxW - 3 - title.length);
+        lines.push(` ${theme.border}┌─${theme.accent}${title}${theme.border}${"─".repeat(fill)}┐${RST}`);
+        const codeLines = String(msg.text || "").split(/\r?\n/).slice(0, 14);
+        codeLines.forEach((cl, idx) => {
+          const ln = String(idx + 1).padStart(2, " ");
+          const shown = truncPlain(cl, Math.max(10, textW - 4));
+          const rowText = `${ln}  ${shown}`;
+          const pad = Math.max(0, boxW - 4 - rowText.length);
+          lines.push(` ${theme.border}│${RST} ${DIM}${theme.sub}${ln}${RST}  ${theme.primarySoft}${shown}${" ".repeat(pad)} ${theme.border}│${RST}`);
+        });
+        lines.push(` ${theme.border}└${"─".repeat(Math.max(2, boxW - 2))}┘${RST}`);
       } else if (msg.role === "assistant") {
         lines.push("");
-        for (const l of wrapWords(msg.text, textW)) {
-          lines.push(`  ${theme.text}${l}${RST}`);
+        lines.push(...renderMdBlock(msg.text, textW, theme));
+        if (msg.meta) {
+          lines.push(`  ${DIM}${theme.sub}${truncPlain(msg.meta, textW)}${RST}`);
         }
       } else if (msg.role === "tool") {
         const isErr = msg.ok === false;
@@ -1039,6 +1203,29 @@ export class FullScreenTUI {
           ` ${theme.surface}${theme.ok} [y] ruxsat  ${theme.err}[n] rad  ${theme.accent}[a] hammasi ${RST}`,
         ]
       : [];
+    if (this.questionState) {
+      const qs = this.questionState;
+      const qw = Math.max(30, cols - 2);
+      const qi = qw - 4;
+      confirmRows.push(` ${theme.primary}┌─${BOLD} Questions ${RST}${theme.primary}${"─".repeat(Math.max(1, qw - 14))}┐${RST}`);
+      for (const l of wrapWords(qs.question, qi)) {
+        const pad = Math.max(0, qi - l.length);
+        confirmRows.push(` ${theme.primary}│${RST} ${BOLD}${theme.text}${l}${" ".repeat(pad)} ${theme.primary}│${RST}`);
+      }
+      qs.options.forEach((opt, i) => {
+        const isSel = i === qs.idx;
+        const label = truncPlain(`${i + 1}. ${opt}`, qi);
+        const pad = Math.max(0, qi - label.length);
+        if (isSel) {
+          confirmRows.push(` ${theme.primary}│${RST} ${theme.selBg}${theme.selFg}${BOLD}${label}${" ".repeat(pad)}${RST} ${theme.primary}│${RST}`);
+        } else {
+          confirmRows.push(` ${theme.primary}│${RST} ${theme.text}${label}${" ".repeat(pad)} ${theme.primary}│${RST}`);
+        }
+      });
+      const foot = truncPlain("↑↓ select · enter submit · esc dismiss", qi);
+      confirmRows.push(` ${theme.primary}│${RST} ${theme.sub}${foot}${" ".repeat(Math.max(0, qi - foot.length))} ${theme.primary}│${RST}`);
+      confirmRows.push(` ${theme.primary}└${"─".repeat(qw - 2)}┘${RST}`);
+    }
 
     const bottomReserve = composer.length + palette.length + confirmRows.length + 1;
     const mainHeight = Math.max(4, rows - bottomReserve);

@@ -7,7 +7,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 
 import { getTheme, THEMES, BOLD, DIM } from "../src/themes.js";
-import { PROVIDERS, resolveApiKey, maskApiKey, guessContextLength, callChatCompletion } from "../src/providers.js";
+import { PROVIDERS, resolveApiKey, maskApiKey, guessContextLength, callChatCompletion, streamChatCompletion } from "../src/providers.js";
 import {
   card,
   formatDiffLines,
@@ -21,7 +21,24 @@ import { executeTool, getGitBranch, startLiveServer, TOOL_SCHEMAS } from "../src
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.7.0";
+const VERSION = "0.9.2";
+
+const ASK_QUESTION_SCHEMA = {
+  type: "function",
+  function: {
+    name: "ask_question",
+    description: "Ask the user a short multiple-choice question (2-5 options) before coding when the request is ambiguous.",
+    parameters: {
+      type: "object",
+      properties: {
+        question: { type: "string", description: "Short clear question." },
+        options: { type: "array", items: { type: "string" }, description: "2 to 5 concise choices." },
+      },
+      required: ["question", "options"],
+    },
+  },
+};
+
 const CONFIG_DIR = path.join(os.homedir(), ".config", "revilend-code");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 const SESSIONS_DIR = path.join(CONFIG_DIR, "sessions");
@@ -194,6 +211,8 @@ async function startInteractiveTui(cfg, root, opts) {
   let apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, opts.plan ? "plan" : "build") }];
   let autoYes = Boolean(opts.yes);
   let liveServer = null;
+  let showThinking = true;
+  let msgSeq = 0;
   let activeAbort = null;
   const mcp = new McpManager();
   let mcpSummary = { total: 0, online: 0, toolCount: 0, servers: [] };
@@ -267,6 +286,11 @@ async function startInteractiveTui(cfg, root, opts) {
         } else {
           tui.addMessage({ role: "tool", ok: false, text: `Papka topilmadi: ${arg}` });
         }
+        return;
+      }
+      if (cmd === "/think") {
+        tui.thinkExpanded = !tui.thinkExpanded;
+        tui.flash(`Thoughts: ${tui.thinkExpanded ? "expanded" : "collapsed"}`);
         return;
       }
       if (cmd === "/stats" || cmd === "/cost") {
@@ -361,17 +385,58 @@ async function startInteractiveTui(cfg, root, opts) {
       try {
         for (let step = 0; step < 8; step++) {
           if (signal.aborted) break;
-          const allTools = [...TOOL_SCHEMAS, ...mcp.getToolSchemas()];
-          const data = await callChatCompletion(cfg, apiMessages, allTools, {
-            disableTools: mode === "ask",
-            signal,
-          });
+          const allTools = [...TOOL_SCHEMAS, ASK_QUESTION_SCHEMA, ...mcp.getToolSchemas()];
+          const stepStartAt = Date.now();
+          let thinkStartAt = 0;
+          let thinkEndAt = 0;
+          const thinkId = `t_${++msgSeq}`;
+          const replyId = `a_${++msgSeq}`;
+          let accThink = "";
+          let accText = "";
+          let lastDraw = 0;
+
+          const data = await streamChatCompletion(
+            cfg,
+            apiMessages,
+            allTools,
+            { disableTools: mode === "ask", signal },
+            {
+              onReasoning: (chunk) => {
+                if (!thinkStartAt) thinkStartAt = Date.now();
+                thinkEndAt = Date.now();
+                accThink += chunk;
+                if (!showThinking) return;
+                tui.busyLabel = "O'ylayapman...";
+                const now = Date.now();
+                if (now - lastDraw >= 90) {
+                  lastDraw = now;
+                  tui.upsertMessage(thinkId, { role: "thinking", text: accThink, live: true });
+                }
+              },
+              onContent: (chunk) => {
+                accText += chunk;
+                tui.busyLabel = "Yozayapman...";
+                const now = Date.now();
+                if (now - lastDraw >= 75) {
+                  lastDraw = now;
+                  tui.upsertMessage(replyId, { role: "assistant", text: accText });
+                }
+              },
+            }
+          );
+
           if (signal.aborted) break;
+          const elapsedMs = Math.max(1, Date.now() - stepStartAt);
+          const thinkMs = thinkStartAt ? Math.max(1, thinkEndAt - thinkStartAt) : 0;
+          if (showThinking && accThink.trim()) {
+            tui.upsertMessage(thinkId, { role: "thinking", text: accThink.trim(), live: false, ms: thinkMs });
+          }
+
           const u = data.usage || {};
           const pTok = Number(u.prompt_tokens || 0) || 0;
           const cTok = Number(u.completion_tokens || 0) || 0;
           const estIn = pTok || Math.ceil(JSON.stringify(apiMessages).length / 4);
-          const estOut = cTok || Math.ceil(String(data.choices?.[0]?.message?.content || "").length / 4);
+          const estOut = cTok || Math.ceil((accText + accThink).length / 4);
           let stepCost = Number(u.cost || u.total_cost || 0) || 0;
           if (!stepCost && !String(cfg.model || "").endsWith(":free")) {
             stepCost = estIn * Number(cfg.promptPrice || 0) + estOut * Number(cfg.completionPrice || 0);
@@ -382,17 +447,18 @@ async function startInteractiveTui(cfg, root, opts) {
           sessionUsage.costUsd += stepCost;
           sessionUsage.requests += 1;
           tui.setUsage(sessionUsage);
-          const msg = data.choices?.[0]?.message || {};
-          const calls = msg.tool_calls || [];
+          if (accText.trim()) {
+            const sec = (elapsedMs / 1000).toFixed(1);
+            const tps = (estOut / (elapsedMs / 1000)).toFixed(1);
+            tui.upsertMessage(replyId, { role: "assistant", text: accText.trim(), meta: `${sec}s · ${tps} tok/s` });
+          }
+
+          const calls = data.tool_calls || [];
           apiMessages.push({
             role: "assistant",
-            content: msg.content || "",
+            content: accText || "",
             ...(calls.length ? { tool_calls: calls } : {}),
           });
-
-          if (msg.content && String(msg.content).trim()) {
-            tui.addMessage({ role: "assistant", text: String(msg.content).trim() });
-          }
           if (!calls.length) break;
 
           for (const tc of calls) {
@@ -404,6 +470,33 @@ async function startInteractiveTui(cfg, root, opts) {
             try {
               parsedArgs = JSON.parse(rawArgs);
             } catch {}
+
+            if (name === "ask_question") {
+              tui.stopBusy();
+              const picked = await tui.askQuestion(parsedArgs.question || "Tanlang:", parsedArgs.options || []);
+              tui.addMessage({ role: "tool", ok: Boolean(picked), text: `Question → ${picked || "bekor qilindi"}` });
+              apiMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                content: picked ? `User selected: ${picked}` : "User dismissed the question.",
+              });
+              tui.startBusy("Davom etilmoqda...");
+              continue;
+            }
+
+            // Show live code / diff / command card BEFORE executing!
+            if (name === "edit_file" && (parsedArgs.old_str !== undefined || parsedArgs.new_str !== undefined)) {
+              const oldLines = String(parsedArgs.old_str || "").split("\n").map((l) => `- ${l}`);
+              const newLines = String(parsedArgs.new_str || "").split("\n").map((l) => `+ ${l}`);
+              tui.addMessage({ role: "diff", title: `edit_file · ${parsedArgs.path || ""}`, text: [...oldLines, ...newLines].join("\n") });
+            } else if (name === "write_file" && parsedArgs.content) {
+              tui.addMessage({ role: "code", title: `write_file · ${parsedArgs.path || ""}`, text: String(parsedArgs.content) });
+            } else if (name === "run_bash" && parsedArgs.command) {
+              tui.addMessage({ role: "code", title: "bash", text: `$ ${parsedArgs.command}` });
+            } else if (mcp.hasTool(name)) {
+              const codeArg = parsedArgs.code || parsedArgs.script || JSON.stringify(parsedArgs, null, 2);
+              tui.addMessage({ role: "code", title: name.replace(/^mcp__/, "mcp · ").replace(/__/g, " "), text: String(codeArg) });
+            }
 
             const needsConfirm =
               !autoYes &&
@@ -437,8 +530,10 @@ async function startInteractiveTui(cfg, root, opts) {
                   theme: getTheme(cfg.theme),
                   ask: async () => "y",
                 });
-            tui.addMessage({ role: "tool", ok: !String(result).startsWith("ERROR"), text: `${name} (${String(parsedArgs.path || parsedArgs.command || "").slice(0, 40)})` });
-            apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(result).slice(0, 6000) });
+            const resStr = String(result);
+            const shortRes = resStr.replace(/\s+/g, " ").slice(0, 70);
+            tui.addMessage({ role: "tool", ok: !resStr.startsWith("ERROR"), text: `${name} → ${shortRes}` });
+            apiMessages.push({ role: "tool", tool_call_id: tc.id, content: resStr.slice(0, 6000) });
           }
         }
         notifyDone("revilend-code", "Javob tayyor");
