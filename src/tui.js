@@ -148,9 +148,10 @@ export const SLASH_COMMANDS = [
   { cmd: "/themes", desc: "Switch UI color theme" },
   { cmd: "/connect", desc: "Provider & masked API key" },
   { cmd: "/agents", desc: "Switch mode (Build/Plan/Ask)" },
-  { cmd: "/clear", desc: "Clear conversation" },
-  { cmd: "/sessions", desc: "Resume saved session" },
-  { cmd: "/save", desc: "Save current session" },
+  { cmd: "/new", desc: "New chat (auto-saves current)" },
+  { cmd: "/sessions", desc: "Open / switch saved chats" },
+  { cmd: "/save", desc: "Save or rename current chat" },
+  { cmd: "/clear", desc: "New chat (auto-saves current)" },
   { cmd: "/cd", desc: "Show or change directory" },
   { cmd: "/diff", desc: "Show git diff preview" },
   { cmd: "/git", desc: "Show git status" },
@@ -429,7 +430,17 @@ export class FullScreenTUI {
       type: "sessions",
       query: "",
       idx: 0,
-      items: list.map((id) => ({ id })),
+      items: list.map((item) =>
+        typeof item === "string"
+          ? { id: item, title: item, updatedAt: "", count: 0 }
+          : {
+              id: item.id,
+              title: item.title || item.id,
+              updatedAt: item.updatedAt || "",
+              count: item.count || 0,
+              model: item.model || "",
+            }
+      ),
     };
     this.paletteOpen = false;
     this.render();
@@ -448,6 +459,7 @@ export class FullScreenTUI {
     return this.modal.items.filter(
       (it) =>
         String(it.id || "").toLowerCase().includes(q) ||
+        String(it.title || "").toLowerCase().includes(q) ||
         String(it.label || "").toLowerCase().includes(q) ||
         String(it.desc || "").toLowerCase().includes(q)
     );
@@ -671,6 +683,16 @@ export class FullScreenTUI {
     }
 
     // 8. Backspace
+    if (s === "\x04" && m.type === "sessions" && list[m.idx]) {
+      const target = list[m.idx];
+      if (this.handlers.deleteSessionById && this.handlers.deleteSessionById(target.id)) {
+        m.items = m.items.filter((x) => x.id !== target.id);
+        if (m.idx >= m.items.length) m.idx = Math.max(0, m.items.length - 1);
+        this.flash(`O'chirildi: ${truncPlain(target.title || target.id, 20)}`);
+      }
+      this.render();
+      return;
+    }
     if (s === "\x7f" || s === "\b") {
       if (this.cursor > 0) {
         this.input = this.input.slice(0, this.cursor - 1) + this.input.slice(this.cursor);
@@ -813,9 +835,10 @@ export class FullScreenTUI {
         return;
       }
       if (m.type === "sessions" && list[m.idx]) {
-        this.handlers.loadSessionById(list[m.idx].id);
+        const picked = list[m.idx];
+        this.handlers.loadSessionById(picked.id);
         this.modal = null;
-        this.flash(`Yuklandi: ${list[m.idx].id}`);
+        this.flash(`Ochildi: ${truncPlain(picked.title || picked.id, 24)}`);
         return;
       }
       return;
@@ -864,7 +887,7 @@ export class FullScreenTUI {
       this.openHelpModal();
       return;
     }
-    if (text === "/clear") {
+    if (text === "/new" || text === "/clear") {
       this.handlers.clearChat();
       this.messages = [];
       this.scrollOffset = 0;
@@ -1154,6 +1177,11 @@ export class FullScreenTUI {
           }
         } else if (m.type === "connect") {
           label = padPlain(`${it.id} · ${it.note}`, inner);
+        } else if (m.type === "sessions") {
+          const meta = `${it.count || 0}msg`;
+          const maxTitle = Math.max(8, inner - meta.length - 1);
+          const t = truncPlain(it.title || it.id, maxTitle);
+          label = padPlain(t, maxTitle) + " " + meta;
         } else {
           label = padPlain(it.id, inner);
         }
@@ -1171,6 +1199,8 @@ export class FullScreenTUI {
         ? `${m.status || ""} · ↑↓ move · enter select`
         : m.type === "connect"
         ? `Key saved masked · ${maskApiKey(this.handlers.getConfig().apiKey)}`
+        : m.type === "sessions"
+        ? "↑↓ move · enter open · ctrl+d del"
         : "↑↓ move · enter select · esc close";
     box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
     box.push(row(`${theme.sub}${truncPlain(foot, inner)}${RST}`));

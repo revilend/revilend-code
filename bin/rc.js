@@ -21,7 +21,7 @@ import { executeTool, getGitBranch, startLiveServer, TOOL_SCHEMAS } from "../src
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.9.2";
+const VERSION = "0.9.3";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -119,31 +119,83 @@ function countMcpServers(root) {
   return 0;
 }
 
-function saveSession(messages, cfg, root) {
+function deriveSessionTitle(messages, fallback = "Yangi chat") {
+  const firstUser = (messages || []).find((m) => m.role === "user" && typeof m.content === "string" && m.content.trim());
+  if (!firstUser) return fallback;
+  const clean = firstUser.content.replace(/\s+/g, " ").trim();
+  return clean.length > 36 ? clean.slice(0, 35) + "…" : clean;
+}
+
+function makeSessionId() {
+  return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+}
+
+function saveSession(messages, cfg, root, opts = {}) {
+  const hasUser = (messages || []).some((m) => m.role === "user");
+  if (!hasUser && !opts.force) return null;
   fs.mkdirSync(SESSIONS_DIR, { recursive: true });
-  const id = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const id = opts.id || makeSessionId();
+  const title = (opts.title && String(opts.title).trim()) || deriveSessionTitle(messages);
+  const updatedAt = new Date().toISOString();
   const fp = path.join(SESSIONS_DIR, `${id}.json`);
-  fs.writeFileSync(fp, JSON.stringify({ id, root, model: cfg.model, messages }, null, 2), "utf8");
+  const payload = {
+    id,
+    title,
+    updatedAt,
+    root,
+    model: cfg.model,
+    messages,
+    uiMessages: Array.isArray(opts.uiMessages) ? opts.uiMessages.slice(-200) : undefined,
+    usage: opts.usage || undefined,
+  };
+  fs.writeFileSync(fp, JSON.stringify(payload, null, 2), "utf8");
   return id;
 }
 
 function listSessions() {
   if (!fs.existsSync(SESSIONS_DIR)) return [];
-  return fs
-    .readdirSync(SESSIONS_DIR)
-    .filter((f) => f.endsWith(".json"))
-    .sort()
-    .reverse()
-    .slice(0, 20)
-    .map((f) => f.replace(/\.json$/, ""));
+  const items = [];
+  for (const f of fs.readdirSync(SESSIONS_DIR)) {
+    if (!f.endsWith(".json")) continue;
+    const id = f.replace(/\.json$/, "");
+    const fp = path.join(SESSIONS_DIR, f);
+    try {
+      const data = JSON.parse(fs.readFileSync(fp, "utf8"));
+      const stat = fs.statSync(fp);
+      const count = Array.isArray(data.messages) ? data.messages.filter((m) => m.role === "user").length : 0;
+      items.push({
+        id: data.id || id,
+        title: data.title || deriveSessionTitle(data.messages, id),
+        updatedAt: data.updatedAt || stat.mtime.toISOString(),
+        model: data.model || "",
+        count,
+      });
+    } catch {
+      items.push({ id, title: id, updatedAt: "", model: "", count: 0 });
+    }
+  }
+  return items.sort((a, b) => String(b.updatedAt || b.id).localeCompare(String(a.updatedAt || a.id))).slice(0, 30);
 }
 
 function readSession(id) {
   try {
-    const fp = path.join(SESSIONS_DIR, `${id}.json`);
+    const safeId = path.basename(String(id || ""));
+    const fp = path.join(SESSIONS_DIR, `${safeId}.json`);
     if (fs.existsSync(fp)) return JSON.parse(fs.readFileSync(fp, "utf8"));
   } catch {}
   return null;
+}
+
+function deleteSession(id) {
+  try {
+    const safeId = path.basename(String(id || ""));
+    const fp = path.join(SESSIONS_DIR, `${safeId}.json`);
+    if (fs.existsSync(fp)) {
+      fs.unlinkSync(fp);
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 function shortCwd(dir) {
@@ -219,18 +271,41 @@ async function startInteractiveTui(cfg, root, opts) {
   const cleanupMcp = () => mcp.closeAll();
   process.once("exit", cleanupMcp);
   let sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
+  let currentSessionId = null;
+  let currentSessionTitle = null;
+  const autoSave = () => {
+    const savedId = saveSession(apiMessages, cfg, activeRoot, {
+      id: currentSessionId || makeSessionId(),
+      title: currentSessionTitle,
+      uiMessages: tui.messages,
+      usage: sessionUsage,
+    });
+    if (savedId) currentSessionId = savedId;
+    return savedId;
+  };
 
   const tui = new FullScreenTUI({
     getConfig: () => cfg,
     getShortCwd: () => shortCwd(activeRoot),
     getMcpCount: () => mcpSummary.online || countMcpServers(activeRoot),
     listSessions,
+    deleteSessionById: (id) => {
+      const ok = deleteSession(id);
+      if (ok && currentSessionId === id) {
+        currentSessionId = null;
+        currentSessionTitle = null;
+      }
+      return ok;
+    },
     onAbort: () => {
       if (activeAbort) activeAbort.abort();
     },
     clearChat: () => {
+      autoSave();
+      currentSessionId = null;
+      currentSessionTitle = null;
       apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id) }];
-      sessionUsage.ctxTokens = 0;
+      sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
       tui.setUsage(sessionUsage);
     },
     setModel: (modelId, meta) => {
@@ -257,21 +332,50 @@ async function startInteractiveTui(cfg, root, opts) {
       saveConfig(cfg);
     },
     loadSessionById: (id) => {
+      autoSave();
       const data = readSession(id);
       if (!data) return;
+      currentSessionId = data.id || id;
+      currentSessionTitle = data.title || null;
       apiMessages = Array.isArray(data.messages) ? data.messages : apiMessages;
+      if (data.usage && typeof data.usage === "object") {
+        sessionUsage = {
+          inTokens: Number(data.usage.inTokens || 0),
+          outTokens: Number(data.usage.outTokens || 0),
+          ctxTokens: Number(data.usage.ctxTokens || 0),
+          costUsd: Number(data.usage.costUsd || 0),
+          requests: Number(data.usage.requests || 0),
+        };
+      } else {
+        sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
+      }
+      tui.setUsage(sessionUsage);
+      tui.scrollOffset = 0;
       tui.messages = [];
-      for (const m of apiMessages) {
-        if (m.role === "user") tui.addMessage({ role: "user", text: m.content });
-        else if (m.role === "assistant" && m.content) tui.addMessage({ role: "assistant", text: m.content });
+      if (Array.isArray(data.uiMessages) && data.uiMessages.length) {
+        tui.messages = data.uiMessages.slice();
+        tui.render();
+      } else {
+        for (const m of apiMessages) {
+          if (m.role === "user") tui.addMessage({ role: "user", text: m.content });
+          else if (m.role === "assistant" && m.content) tui.addMessage({ role: "assistant", text: m.content });
+        }
       }
     },
     onSlash: async (cmdLine) => {
       const [cmd, ...rest] = cmdLine.trim().split(/\s+/);
       const arg = rest.join(" ").trim();
       if (cmd === "/save") {
-        const id = saveSession(apiMessages, cfg, activeRoot);
-        tui.flash(`Saqlandi: ${id}`);
+        if (arg) currentSessionTitle = arg;
+        const id = saveSession(apiMessages, cfg, activeRoot, {
+          id: currentSessionId || makeSessionId(),
+          title: currentSessionTitle,
+          uiMessages: tui.messages,
+          usage: sessionUsage,
+          force: true,
+        });
+        currentSessionId = id;
+        tui.flash(`Saqlandi: ${currentSessionTitle || id}`);
         return;
       }
       if (cmd === "/cd") {
@@ -544,6 +648,7 @@ async function startInteractiveTui(cfg, root, opts) {
           tui.addMessage({ role: "tool", ok: false, text: e.message });
         }
       } finally {
+        autoSave();
         activeAbort = null;
         tui.stopBusy();
       }
