@@ -1,0 +1,1091 @@
+// Zero-dependency full-screen OpenCode-style TUI engine for Android Termux & Desktop.
+
+import { RST, BOLD, DIM, THEMES, getTheme } from "./themes.js";
+import { PROVIDERS, fetchModels, guessContextLength, maskApiKey } from "./providers.js";
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+export function stripAnsi(s) {
+  return String(s || "").replace(ANSI_RE, "");
+}
+
+export function visLen(s) {
+  return stripAnsi(s).length;
+}
+
+export function truncPlain(s, max) {
+  const str = String(s || "");
+  if (max <= 0) return "";
+  if (str.length <= max) return str;
+  if (max === 1) return "…";
+  return str.slice(0, max - 1) + "…";
+}
+
+export function padPlain(s, width) {
+  const str = truncPlain(s, width);
+  return str + " ".repeat(Math.max(0, width - str.length));
+}
+
+export function wrapWords(text, width) {
+  const w = Math.max(12, width);
+  const out = [];
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    if (!rawLine) {
+      out.push("");
+      continue;
+    }
+    const words = rawLine.split(" ");
+    let cur = "";
+    for (const word of words) {
+      if (word.length > w) {
+        if (cur) {
+          out.push(cur);
+          cur = "";
+        }
+        for (let i = 0; i < word.length; i += w) {
+          out.push(word.slice(i, i + w));
+        }
+        continue;
+      }
+      const next = cur ? `${cur} ${word}` : word;
+      if (next.length > w) {
+        out.push(cur);
+        cur = word;
+      } else {
+        cur = next;
+      }
+    }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+
+function centerRow(content, width, visibleLen) {
+  const pad = Math.max(0, Math.floor((width - visibleLen) / 2));
+  return " ".repeat(pad) + content;
+}
+
+
+export function formatTokens(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(num >= 10000 ? 0 : 1)}K`;
+  return String(Math.round(num));
+}
+
+export function formatCost(usd) {
+  const val = Number(usd || 0);
+  if (val <= 0) return "$0.00";
+  if (val < 0.01) return `$${val.toFixed(4)}`;
+  return `$${val.toFixed(2)}`;
+}
+
+export const SLASH_COMMANDS = [
+  { cmd: "/models", desc: "Switch AI model (live search)" },
+  { cmd: "/themes", desc: "Switch UI color theme" },
+  { cmd: "/connect", desc: "Provider & masked API key" },
+  { cmd: "/agents", desc: "Switch mode (Build/Plan/Ask)" },
+  { cmd: "/clear", desc: "Clear conversation" },
+  { cmd: "/sessions", desc: "Resume saved session" },
+  { cmd: "/save", desc: "Save current session" },
+  { cmd: "/cd", desc: "Show or change directory" },
+  { cmd: "/diff", desc: "Show git diff preview" },
+  { cmd: "/git", desc: "Show git status" },
+  { cmd: "/mcp", desc: "List MCP server configs" },
+  { cmd: "/serve", desc: "Start Termux live preview" },
+  { cmd: "/stats", desc: "Tokens, cost & context meter" },
+  { cmd: "/status", desc: "Show active config & dir" },
+  { cmd: "/help", desc: "Keyboard shortcuts & help" },
+  { cmd: "/exit", desc: "Exit revilend-code" },
+];
+
+export const MODES = [
+  { id: "build", label: "Build", note: "Edit files & bash (approval)" },
+  { id: "plan", label: "Plan", note: "Read-only inspection & plan" },
+  { id: "ask", label: "Ask", note: "Fast chat without tools" },
+];
+
+function wordmarkLines(theme, cols) {
+  if (cols >= 50) {
+    // Sleek compact Unicode wordmark inspired by OpenCode
+    const line1 = `${theme.sub}revilend${RST} ${BOLD}${theme.primary}code${RST}`;
+    const v1 = "revilend code".length;
+    const rule = `${theme.border}${"━".repeat(Math.min(28, cols - 8))}${RST}`;
+    const vRule = Math.min(28, cols - 8);
+    const sub = `${DIM}${theme.sub}Termux · Multi-Provider AI Agent${RST}`;
+    const vSub = "Termux · Multi-Provider AI Agent".length;
+    return [
+      centerRow(line1, cols, v1),
+      centerRow(rule, cols, vRule),
+      centerRow(sub, cols, vSub),
+    ];
+  }
+  const title = `${theme.sub}revilend${RST} ${BOLD}${theme.primary}code${RST}`;
+  const sub = `${DIM}${theme.sub}AI coding agent · Termux${RST}`;
+  return [
+    centerRow(title, cols, "revilend code".length),
+    centerRow(sub, cols, "AI coding agent · Termux".length),
+  ];
+}
+
+function buildBigWordmark(theme, cols) {
+  // Exact OpenCode-feel blocky clean two-tone wordmark when wide enough
+  if (cols >= 56) {
+    const a = ["█▀▀▄ █▀▀ ▀█ █ ▀█▀ █   █▀▀ █▄ █ █▀▄", "█▄▄▀ █▀▀  █▄█  █  █   █▀▀ █ ▀█ █ █", "▀  ▀ ▀▀▀   ▀  ▀▀▀ ▀▀▀ ▀▀▀ ▀  ▀ ▀▀ "];
+    const b = [" █▀▀ █▀▀█ █▀▀▄ █▀▀", " █   █  █ █  █ █▀▀", " ▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀"];
+    return a.map((l, i) => {
+      const full = `${theme.sub}${l}${RST}${BOLD}${theme.text}${b[i]}${RST}`;
+      return centerRow(full, cols, l.length + b[i].length);
+    });
+  }
+  // Portrait Termux (40-55 cols): ultra-crisp 2-row "RC" + "revilend code" wordmark
+  const rows = [
+    `${theme.sub}█▀▀▄ █▀▀${RST} ${BOLD}${theme.primary}█▀▀ █▀▀█ █▀▀▄ █▀▀${RST}`,
+    `${theme.sub}█▄▄▀ █▀▀${RST} ${BOLD}${theme.text}█   █  █ █  █ █▀▀${RST}`,
+    `${theme.sub}▀  ▀ ▀▀▀${RST} ${BOLD}${theme.text}▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀${RST}`,
+  ];
+  const rawW = "█▀▀▄ █▀▀ █▀▀ █▀▀█ █▀▀▄ █▀▀".length;
+  if (cols >= rawW + 4) {
+    return rows.map((r) => centerRow(r, cols, rawW));
+  }
+  return wordmarkLines(theme, cols);
+}
+
+export class FullScreenTUI {
+  constructor(handlers) {
+    this.handlers = handlers;
+    this.active = false;
+    this.input = "";
+    this.cursor = 0;
+    this.modeIdx = 0; // 0=build, 1=plan, 2=ask
+    this.messages = []; // { role: 'user'|'assistant'|'tool'|'system'|'diff', title?, text }
+    this.busy = false;
+    this.busyFrame = 0;
+    this.busyLabel = "Fikrlayapman...";
+    this.busyTimer = null;
+
+    // Palette & modals
+    this.paletteOpen = false;
+    this.paletteIdx = 0;
+    this.modal = null; // { type, query, idx, items, step?, draft?, status? }
+    this.confirmState = null; // { label, detail, resolve }
+    this.modelCache = null;
+    this.scrollOffset = 0;
+    this.resizeHandler = () => this.render();
+    this.dataHandler = (buf) => this.onKey(buf);
+    this.statusFlash = "";
+    this.lastEscAt = 0;
+    this.usage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
+    this.statusFlashTimer = null;
+  }
+
+  get mode() {
+    return MODES[this.modeIdx];
+  }
+
+  get theme() {
+    return getTheme(this.handlers.getConfig().theme);
+  }
+
+  flash(msg, ms = 2600) {
+    this.statusFlash = msg;
+    if (this.statusFlashTimer) clearTimeout(this.statusFlashTimer);
+    this.statusFlashTimer = setTimeout(() => {
+      this.statusFlash = "";
+      this.render();
+    }, ms);
+    this.render();
+  }
+
+  startBusy(label = "Javob yozilmoqda...") {
+    this.busy = true;
+    this.busyLabel = label;
+    this.busyFrame = 0;
+    if (this.busyTimer) clearInterval(this.busyTimer);
+    this.busyTimer = setInterval(() => {
+      this.busyFrame = (this.busyFrame + 1) % 8;
+      this.render();
+    }, 110);
+    this.render();
+  }
+
+  stopBusy() {
+    this.busy = false;
+    if (this.busyTimer) {
+      clearInterval(this.busyTimer);
+      this.busyTimer = null;
+    }
+    this.render();
+  }
+
+  setUsage(u) {
+    this.usage = { ...this.usage, ...u };
+    this.render();
+  }
+
+  addMessage(msg) {
+    this.messages.push(msg);
+    this.scrollOffset = 0;
+    this.render();
+  }
+
+  askConfirm(label, detail) {
+    return new Promise((resolve) => {
+      this.confirmState = { label, detail, resolve };
+      this.render();
+    });
+  }
+
+  start() {
+    this.active = true;
+    process.stdout.write("\x1b[?1049h\x1b[?25l");
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+    }
+    process.stdin.resume();
+    process.stdin.on("data", this.dataHandler);
+    process.stdout.on("resize", this.resizeHandler);
+    this.render();
+  }
+
+  stop() {
+    if (!this.active) return;
+    this.active = false;
+    if (this.busyTimer) clearInterval(this.busyTimer);
+    if (this.statusFlashTimer) clearTimeout(this.statusFlashTimer);
+    process.stdout.removeListener("resize", this.resizeHandler);
+    process.stdin.removeListener("data", this.dataHandler);
+    if (process.stdin.isTTY) {
+      try {
+        process.stdin.setRawMode(false);
+      } catch {}
+    }
+    process.stdin.pause();
+    process.stdout.write("\x1b[?25h\x1b[?1049l");
+  }
+
+  getFilteredCommands() {
+    const q = this.input.trim().toLowerCase();
+    if (!q.startsWith("/")) return SLASH_COMMANDS;
+    return SLASH_COMMANDS.filter(
+      (c) => c.cmd.toLowerCase().includes(q) || c.desc.toLowerCase().includes(q.slice(1))
+    );
+  }
+
+  openModelsModal() {
+    const cfg = this.handlers.getConfig();
+    const curated = (PROVIDERS[cfg.provider]?.curated || []).map((id) => ({
+      id,
+      group: PROVIDERS[cfg.provider]?.label || cfg.provider,
+      free: id.includes(":free"),
+    }));
+    const initial = this.modelCache && this.modelCache.provider === cfg.provider ? this.modelCache.items : curated;
+    this.modal = {
+      type: "models",
+      query: "",
+      idx: 0,
+      items: initial,
+      status: "Yangilanmoqda...",
+    };
+    this.paletteOpen = false;
+    this.render();
+
+    fetchModels(cfg).then((items) => {
+      if (!this.modal || this.modal.type !== "models") return;
+      this.modelCache = { provider: cfg.provider, items };
+      this.modal.items = items;
+      this.modal.status = `${items.length} model`;
+      this.modal.idx = Math.min(this.modal.idx, Math.max(0, this.getModalFiltered().length - 1));
+      this.render();
+    });
+  }
+
+  openThemesModal() {
+    const cfg = this.handlers.getConfig();
+    const names = Object.keys(THEMES);
+    const idx = Math.max(0, names.indexOf(cfg.theme));
+    this.modal = {
+      type: "themes",
+      query: "",
+      idx,
+      origTheme: cfg.theme,
+      items: names.map((name) => ({ id: name, desc: THEMES[name].desc })),
+    };
+    this.paletteOpen = false;
+    this.render();
+  }
+
+  openConnectModal() {
+    const cfg = this.handlers.getConfig();
+    const keys = Object.keys(PROVIDERS);
+    this.modal = {
+      type: "connect",
+      step: "provider",
+      idx: Math.max(0, keys.indexOf(cfg.provider)),
+      query: "",
+      items: keys.map((k) => ({ id: k, label: PROVIDERS[k].label, note: PROVIDERS[k].note })),
+      draft: {
+        provider: cfg.provider,
+        baseUrl: cfg.baseUrl,
+        apiKey: "",
+      },
+    };
+    this.paletteOpen = false;
+    this.render();
+  }
+
+  openSessionsModal() {
+    const list = this.handlers.listSessions();
+    this.modal = {
+      type: "sessions",
+      query: "",
+      idx: 0,
+      items: list.map((id) => ({ id })),
+    };
+    this.paletteOpen = false;
+    this.render();
+  }
+
+  openHelpModal() {
+    this.modal = { type: "help", query: "", idx: 0, items: [] };
+    this.paletteOpen = false;
+    this.render();
+  }
+
+  getModalFiltered() {
+    if (!this.modal) return [];
+    const q = (this.modal.query || "").trim().toLowerCase();
+    if (!q) return this.modal.items;
+    return this.modal.items.filter(
+      (it) =>
+        String(it.id || "").toLowerCase().includes(q) ||
+        String(it.label || "").toLowerCase().includes(q) ||
+        String(it.desc || "").toLowerCase().includes(q)
+    );
+  }
+
+  async onKey(buf) {
+    const s = buf.toString("utf8");
+
+    // 1. Inline confirmation overlay
+    if (this.confirmState) {
+      const ch = s.toLowerCase();
+      if (ch === "y" || s === "\r" || s === "\n") {
+        const cb = this.confirmState.resolve;
+        this.confirmState = null;
+        cb("yes");
+        this.render();
+        return;
+      }
+      if (ch === "a") {
+        const cb = this.confirmState.resolve;
+        this.confirmState = null;
+        cb("all");
+        this.render();
+        return;
+      }
+      if (ch === "n" || s === "\x1b" || s === "\x03") {
+        const cb = this.confirmState.resolve;
+        this.confirmState = null;
+        cb("no");
+        this.render();
+        return;
+      }
+      return;
+    }
+
+    // 2. Ctrl+C
+    if (s === "\x03") {
+      if (this.modal) {
+        if (this.modal.type === "themes" && this.modal.origTheme) {
+          this.handlers.setTheme(this.modal.origTheme, false);
+        }
+        this.modal = null;
+        this.render();
+        return;
+      }
+      if (this.paletteOpen) {
+        this.paletteOpen = false;
+        this.input = "";
+        this.cursor = 0;
+        this.render();
+        return;
+      }
+      this.stop();
+      process.exit(0);
+    }
+
+    // 3. Modal input handling
+    if (this.modal) {
+      this.handleModalKey(s);
+      return;
+    }
+
+    // 4. Busy: allow double-Esc to abort active request, plus scroll
+    if (this.busy) {
+      if (s === "\x1b") {
+        const now = Date.now();
+        if (now - this.lastEscAt <= 1200) {
+          this.lastEscAt = 0;
+          if (this.handlers.onAbort) this.handlers.onAbort();
+          this.flash("To'xtatildi (Esc×2)", 2200);
+        } else {
+          this.lastEscAt = now;
+          this.flash("To'xtatish uchun Esc ni yana bosing", 1200);
+        }
+        return;
+      }
+      if (s === "\x1b[A") {
+        this.scrollOffset += 2;
+        this.render();
+      } else if (s === "\x1b[B") {
+        this.scrollOffset = Math.max(0, this.scrollOffset - 2);
+        this.render();
+      }
+      return;
+    }
+
+    // 5. Global shortcuts
+    // Shift+Tab cycles mode (Build / Plan / Ask)
+    if (s === "\x1b[Z") {
+      this.modeIdx = (this.modeIdx + 1) % MODES.length;
+      this.flash(`Mode: ${this.mode.label}`);
+      return;
+    }
+    // Ctrl+P opens command palette
+    if (s === "\x10") {
+      this.paletteOpen = !this.paletteOpen;
+      if (this.paletteOpen && !this.input.startsWith("/")) {
+        this.input = "/";
+        this.cursor = 1;
+      }
+      this.paletteIdx = 0;
+      this.render();
+      return;
+    }
+    // Ctrl+L clears chat
+    if (s === "\x0c") {
+      this.handlers.clearChat();
+      this.messages = [];
+      this.scrollOffset = 0;
+      this.render();
+      return;
+    }
+
+    // 6. Navigation inside / palette
+    if (this.paletteOpen || this.input.startsWith("/")) {
+      const list = this.getFilteredCommands();
+      if (s === "\x1b[A") {
+        if (list.length) this.paletteIdx = (this.paletteIdx - 1 + list.length) % list.length;
+        this.render();
+        return;
+      }
+      if (s === "\x1b[B") {
+        if (list.length) this.paletteIdx = (this.paletteIdx + 1) % list.length;
+        this.render();
+        return;
+      }
+      if (s === "\t" && list.length) {
+        const picked = list[Math.min(this.paletteIdx, list.length - 1)];
+        this.input = picked.cmd + " ";
+        this.cursor = this.input.length;
+        this.paletteOpen = false;
+        this.render();
+        return;
+      }
+      if (s === "\x1b") {
+        this.paletteOpen = false;
+        this.input = "";
+        this.cursor = 0;
+        this.render();
+        return;
+      }
+    } else {
+      // Scroll chat history when not in palette
+      if (s === "\x1b[A" || s === "\x1b[5~") {
+        this.scrollOffset += s === "\x1b[5~" ? 6 : 2;
+        this.render();
+        return;
+      }
+      if (s === "\x1b[B" || s === "\x1b[6~") {
+        this.scrollOffset = Math.max(0, this.scrollOffset - (s === "\x1b[6~" ? 6 : 2));
+        this.render();
+        return;
+      }
+    }
+
+    // 7. Enter -> submit command or prompt
+    if (s === "\r" || s === "\n") {
+      let text = this.input.trim();
+      if (this.paletteOpen || (text.startsWith("/") && !text.includes(" "))) {
+        const list = this.getFilteredCommands();
+        if (list.length && this.input.startsWith("/")) {
+          const picked = list[Math.min(this.paletteIdx, list.length - 1)];
+          text = picked.cmd;
+        }
+      }
+      this.input = "";
+      this.cursor = 0;
+      this.paletteOpen = false;
+      this.paletteIdx = 0;
+      this.render();
+      if (text) {
+        await this.dispatchInput(text);
+      }
+      return;
+    }
+
+    // 8. Backspace
+    if (s === "\x7f" || s === "\b") {
+      if (this.cursor > 0) {
+        this.input = this.input.slice(0, this.cursor - 1) + this.input.slice(this.cursor);
+        this.cursor -= 1;
+      }
+      this.paletteOpen = this.input.startsWith("/") && !this.input.includes(" ");
+      this.paletteIdx = 0;
+      this.render();
+      return;
+    }
+
+    // 9. Left/Right cursor
+    if (s === "\x1b[D") {
+      this.cursor = Math.max(0, this.cursor - 1);
+      this.render();
+      return;
+    }
+    if (s === "\x1b[C") {
+      this.cursor = Math.min(this.input.length, this.cursor + 1);
+      this.render();
+      return;
+    }
+
+    // 10. Printable characters (including pasted text)
+    const clean = s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f]/g, "");
+    if (clean) {
+      this.input = this.input.slice(0, this.cursor) + clean + this.input.slice(this.cursor);
+      this.cursor += clean.length;
+      this.paletteOpen = this.input.startsWith("/") && !this.input.includes(" ");
+      this.paletteIdx = 0;
+      this.render();
+    }
+  }
+
+  handleModalKey(s) {
+    const m = this.modal;
+    if (!m) return;
+
+    if (s === "\x1b") {
+      if (m.type === "themes" && m.origTheme) {
+        this.handlers.setTheme(m.origTheme, false);
+      }
+      this.modal = null;
+      this.render();
+      return;
+    }
+
+    if (m.type === "help") {
+      if (s === "\r" || s === "\n" || s === "q") {
+        this.modal = null;
+        this.render();
+      }
+      return;
+    }
+
+    if (m.type === "connect" && (m.step === "baseUrl" || m.step === "apiKey")) {
+      if (s === "\r" || s === "\n") {
+        const val = m.query.trim();
+        if (m.step === "baseUrl") {
+          m.draft.baseUrl = val || PROVIDERS[m.draft.provider].baseUrl;
+          m.step = "apiKey";
+          m.query = "";
+          this.render();
+          return;
+        }
+        // Finalize connect
+        m.draft.apiKey = val;
+        this.handlers.applyConnect(m.draft);
+        this.modelCache = null;
+        this.modal = null;
+        this.flash(`Ulandi: ${m.draft.provider}`);
+        return;
+      }
+      if (s === "\x7f" || s === "\b") {
+        m.query = m.query.slice(0, -1);
+        this.render();
+        return;
+      }
+      const clean = s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f]/g, "");
+      if (clean) {
+        m.query += clean;
+        this.render();
+      }
+      return;
+    }
+
+    const list = this.getModalFiltered();
+
+    if (s === "\x1b[A") {
+      if (list.length) {
+        m.idx = (m.idx - 1 + list.length) % list.length;
+        if (m.type === "themes") this.handlers.setTheme(list[m.idx].id, false);
+      }
+      this.render();
+      return;
+    }
+    if (s === "\x1b[B") {
+      if (list.length) {
+        m.idx = (m.idx + 1) % list.length;
+        if (m.type === "themes") this.handlers.setTheme(list[m.idx].id, false);
+      }
+      this.render();
+      return;
+    }
+    if (s === "\r" || s === "\n") {
+      if (m.type === "models") {
+        const chosen = list[m.idx]?.id || m.query.trim();
+        if (chosen) {
+          this.handlers.setModel(chosen, list[m.idx] || null);
+          this.flash(`Model: ${chosen}`);
+        }
+        this.modal = null;
+        this.render();
+        return;
+      }
+      if (m.type === "themes" && list[m.idx]) {
+        this.handlers.setTheme(list[m.idx].id, true);
+        this.flash(`Tema: ${list[m.idx].id}`);
+        this.modal = null;
+        this.render();
+        return;
+      }
+      if (m.type === "connect" && list[m.idx]) {
+        const pKey = list[m.idx].id;
+        m.draft.provider = pKey;
+        m.draft.baseUrl = PROVIDERS[pKey].baseUrl;
+        m.query = "";
+        if (pKey === "custom") {
+          m.step = "baseUrl";
+        } else if (pKey === "ollama" || pKey === "lmstudio") {
+          this.handlers.applyConnect({ provider: pKey, baseUrl: PROVIDERS[pKey].baseUrl, apiKey: "" });
+          this.modelCache = null;
+          this.modal = null;
+          this.flash(`Ulandi: ${pKey} (local)`);
+          return;
+        } else {
+          m.step = "apiKey";
+        }
+        this.render();
+        return;
+      }
+      if (m.type === "sessions" && list[m.idx]) {
+        this.handlers.loadSessionById(list[m.idx].id);
+        this.modal = null;
+        this.flash(`Yuklandi: ${list[m.idx].id}`);
+        return;
+      }
+      return;
+    }
+    if (s === "\x7f" || s === "\b") {
+      m.query = m.query.slice(0, -1);
+      m.idx = 0;
+      this.render();
+      return;
+    }
+    const clean = s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f]/g, "");
+    if (clean) {
+      m.query += clean;
+      m.idx = 0;
+      this.render();
+    }
+  }
+
+  async dispatchInput(text) {
+    if (text === "/exit" || text === "/quit") {
+      this.stop();
+      process.exit(0);
+    }
+    if (text === "/models" || text === "/model") {
+      this.openModelsModal();
+      return;
+    }
+    if (text === "/themes" || text === "/theme") {
+      this.openThemesModal();
+      return;
+    }
+    if (text === "/connect" || text === "/setup") {
+      this.openConnectModal();
+      return;
+    }
+    if (text === "/agents" || text === "/agent") {
+      this.modeIdx = (this.modeIdx + 1) % MODES.length;
+      this.flash(`Mode: ${this.mode.label}`);
+      return;
+    }
+    if (text === "/sessions" || text === "/session") {
+      this.openSessionsModal();
+      return;
+    }
+    if (text === "/help") {
+      this.openHelpModal();
+      return;
+    }
+    if (text === "/clear") {
+      this.handlers.clearChat();
+      this.messages = [];
+      this.scrollOffset = 0;
+      this.flash("Chat tozalandi");
+      return;
+    }
+    if (text.startsWith("/")) {
+      await this.handlers.onSlash(text);
+      return;
+    }
+    await this.handlers.onPrompt(text, this.mode.id);
+  }
+
+  buildComposerLines(cols, theme) {
+    const cfg = this.handlers.getConfig();
+    const boxW = Math.max(30, cols - 2);
+    const innerW = boxW - 2;      // strictly between │ and │
+    const contentW = innerW - 2;  // 1 left pad + content + 1 right pad
+    const modeColor =
+      this.mode.id === "plan"
+        ? theme.barPlan
+        : this.mode.id === "ask"
+        ? theme.barAsk
+        : theme.barBuild;
+
+    // Context & cost summary
+    const maxCtx = Number(cfg.contextLength || guessContextLength(cfg.model));
+    const ctxPct = maxCtx > 0 ? Math.min(100, (this.usage.ctxTokens / maxCtx) * 100) : 0;
+    const ctxColor = ctxPct >= 80 ? theme.err : ctxPct >= 50 ? theme.primary : theme.ok;
+    const ctxLabel = `${formatTokens(this.usage.ctxTokens)}/${formatTokens(maxCtx)}`;
+    const costLabel = formatCost(this.usage.costUsd);
+
+    const bCol = this.busy ? theme.primary : modeColor;
+
+    // Row builder: GUARANTEED exact visible width (1 + boxW)
+    const boxRow = (content) => {
+      const vLen = visLen(content);
+      const pad = Math.max(0, contentW - vLen);
+      return ` ${bCol}│${RST} ${content}${" ".repeat(pad)} ${bCol}│${RST}`;
+    };
+
+    const topLabel = ` ${ctxLabel} (${ctxPct.toFixed(0)}%) `;
+    const topFill = Math.max(1, innerW - topLabel.length - 1);
+    const topTitle = ` ${this.mode.label} `;
+    const usedTop = topTitle.length + topLabel.length;
+    let topLine;
+    if (innerW >= usedTop + 2) {
+      const midFill = innerW - usedTop;
+      topLine = ` ${bCol}╭${BOLD}${modeColor}${topTitle}${RST}${bCol}${"─".repeat(midFill)}${ctxColor}${topLabel}${bCol}╮${RST}`;
+    } else {
+      topLine = ` ${bCol}╭${"─".repeat(Math.max(1, innerW - topLabel.length))}${ctxColor}${topLabel}${bCol}╮${RST}`;
+    }
+
+    // Input line: crisp › prompt chevron + visible cursor + dim placeholder
+    let inputLine;
+    if (!this.input && !this.busy) {
+      const ph = truncPlain("Xabar yozing... (/ menyu)", contentW - 4);
+      inputLine = `${BOLD}${modeColor}›${RST} ${modeColor}█${RST}${theme.sub}${ph}${RST}`;
+    } else if (this.busy) {
+      const dots = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+      const escTip = contentW >= 28 ? " · esc×2" : "";
+      const label = truncPlain(this.busyLabel, Math.max(6, contentW - 2 - escTip.length));
+      inputLine = `${theme.primary}${dots[this.busyFrame]} ${label}${RST}${theme.sub}${escTip}${RST}`;
+    } else {
+      const shown = truncPlain(this.input, contentW - 3);
+      inputLine = `${BOLD}${modeColor}›${RST} ${theme.text}${shown}${modeColor}█${RST}`;
+    }
+
+    // Meta line: clean model name + free/cost pill on the right
+    const rawModel = String(cfg.model || "model");
+    const isFree = rawModel.endsWith(":free");
+    const cleanModel = isFree ? rawModel.slice(0, -5) : rawModel;
+    const badgePlain = isFree ? "free" : costLabel;
+    const badgeColored = isFree ? `${theme.ok}free${RST}` : `${theme.primary}${costLabel}${RST}`;
+    const modelShort = truncPlain(cleanModel, Math.max(8, contentW - badgePlain.length - 2));
+    const metaGap = Math.max(1, contentW - modelShort.length - badgePlain.length);
+    const metaLine = `${theme.sub}${modelShort}${" ".repeat(metaGap)}${badgeColored}`;
+
+    const botLine = ` ${bCol}╰${"─".repeat(innerW)}╯${RST}`;
+
+    const rawCwd = this.handlers.getShortCwd();
+    const rightHint = cols >= 48 ? "shift+tab mode · ctrl+p cmds" : "tab mode · ^p cmds";
+    const maxCwd = Math.max(6, boxW - 2 - rightHint.length);
+    const cwdTrim = truncPlain(rawCwd, maxCwd);
+    const hintGap = Math.max(1, boxW - cwdTrim.length - rightHint.length);
+    const hintText = this.statusFlash
+      ? `${theme.ok}${truncPlain(this.statusFlash, boxW)}${RST}`
+      : `${theme.sub}${cwdTrim}${" ".repeat(hintGap)}${rightHint}${RST}`;
+
+    return [topLine, boxRow(inputLine), boxRow(""), boxRow(metaLine), botLine, ` ${hintText}`];
+  }
+
+  buildPaletteLines(cols, theme) {
+    const list = this.getFilteredCommands();
+    const maxRows = 7;
+    const w = Math.max(28, cols - 2);
+    const out = [];
+    if (!list.length) {
+      out.push(` ${theme.sub}Mos buyruq topilmadi${RST}`);
+      return out;
+    }
+    const start = Math.max(0, Math.min(this.paletteIdx - Math.floor(maxRows / 2), list.length - maxRows));
+    const slice = list.slice(start, start + maxRows);
+    slice.forEach((item, i) => {
+      const realIdx = start + i;
+      const isSel = realIdx === this.paletteIdx;
+      const cmdCol = padPlain(item.cmd, 11);
+      const descCol = padPlain(item.desc, Math.max(8, w - 14));
+      if (isSel) {
+        out.push(` ${theme.selBg}${theme.selFg}${BOLD} ${cmdCol}${descCol} ${RST}`);
+      } else {
+        out.push(` ${theme.surfaceHi}${theme.primary} ${cmdCol}${theme.sub}${descCol} ${RST}`);
+      }
+    });
+    return out;
+  }
+
+  buildChatLines(cols, theme, maxHeight) {
+    const boxW = Math.max(28, cols - 2);
+    const textW = Math.max(18, boxW - 4);
+    const lines = [];
+
+    for (const msg of this.messages) {
+      if (msg.role === "user") {
+        lines.push("");
+        for (const l of wrapWords(msg.text, textW)) {
+          const pad = Math.max(0, boxW - 4 - l.length);
+          lines.push(` ${theme.surface}${theme.primary}┃${RST}${theme.surface} ${BOLD}${theme.text}${l}${RST}${theme.surface}${" ".repeat(pad)} ${RST}`);
+        }
+      } else if (msg.role === "assistant") {
+        lines.push("");
+        for (const l of wrapWords(msg.text, textW)) {
+          lines.push(`  ${theme.text}${l}${RST}`);
+        }
+      } else if (msg.role === "tool") {
+        const isErr = msg.ok === false;
+        if (isErr) {
+          lines.push("");
+          const title = " Xato ";
+          lines.push(` ${theme.err}┌─${BOLD}${title}${RST}${theme.err}${"─".repeat(Math.max(2, boxW - 3 - title.length))}┐${RST}`);
+          for (const l of wrapWords(msg.text, textW)) {
+            const pad = Math.max(0, boxW - 4 - l.length);
+            lines.push(` ${theme.err}│${RST} ${theme.text}${l}${" ".repeat(pad)} ${theme.err}│${RST}`);
+          }
+          lines.push(` ${theme.err}└${"─".repeat(Math.max(2, boxW - 2))}┘${RST}`);
+        } else {
+          const wrapped = wrapWords(msg.text, textW - 2);
+          wrapped.forEach((l, idx) => {
+            const lead = idx === 0 ? `${theme.ok}◆${RST}` : " ";
+            lines.push(`  ${lead} ${theme.sub}${l}${RST}`);
+          });
+        }
+      } else if (msg.role === "diff") {
+        lines.push(`  ${theme.border}┌─ ${theme.accent}${truncPlain(msg.title || "diff", textW - 4)}${RST}`);
+        for (const dl of msg.text.split("\n").slice(0, 12)) {
+          const t = truncPlain(dl, textW - 2);
+          if (dl.startsWith("+")) lines.push(`  ${theme.diffAdd} ${t} ${RST}`);
+          else if (dl.startsWith("-")) lines.push(`  ${theme.diffDel} ${t} ${RST}`);
+          else lines.push(`  ${theme.sub} ${t}${RST}`);
+        }
+      } else {
+        for (const l of wrapWords(msg.text, textW)) {
+          lines.push(`  ${theme.sub}${l}${RST}`);
+        }
+      }
+    }
+    const maxScroll = Math.max(0, lines.length - maxHeight);
+    if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
+    const end = lines.length - this.scrollOffset;
+    const start = Math.max(0, end - maxHeight);
+    return lines.slice(start, end);
+  }
+
+  buildModalOverlay(cols, rows, theme) {
+    const m = this.modal;
+    const mw = Math.max(30, Math.min(cols - 2, 54));
+    const inner = mw - 4;
+    const box = [];
+
+    const topBorder = `${theme.surface}${theme.border}╭${"─".repeat(mw - 2)}╮${RST}`;
+    const botBorder = `${theme.surface}${theme.border}╰${"─".repeat(mw - 2)}╯${RST}`;
+    const row = (content) => {
+      const pad = Math.max(0, mw - 4 - visLen(content));
+      return `${theme.surface}${theme.border}│${RST}${theme.surface} ${content}${" ".repeat(pad)} ${theme.border}│${RST}`;
+    };
+
+    box.push(topBorder);
+
+    if (m.type === "help") {
+      box.push(row(`${BOLD}${theme.primary}Shortcuts & Commands${RST}${" ".repeat(Math.max(1, inner - 23))}${theme.sub}esc${RST}`));
+      box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
+      const pairs = [
+        ["/", "Live command palette"],
+        ["Shift+Tab", "Toggle Build / Plan / Ask"],
+        ["Ctrl+P", "Open command palette"],
+        ["Ctrl+L", "Clear chat history"],
+        ["Ctrl+C", "Cancel modal / exit"],
+        ["/models", "Search & switch model"],
+        ["/themes", "Live preview 6 themes"],
+        ["/connect", "Provider & masked key"],
+      ];
+      for (const [k, v] of pairs) {
+        box.push(row(`${theme.accent}${padPlain(k, 11)}${theme.text}${truncPlain(v, inner - 11)}${RST}`));
+      }
+      box.push(botBorder);
+      return box;
+    }
+
+    if (m.type === "connect" && m.step !== "provider") {
+      const title = m.step === "baseUrl" ? "Custom Base URL" : `API Key · ${m.draft.provider}`;
+      box.push(row(`${BOLD}${theme.primary}${truncPlain(title, inner - 4)}${RST}${" ".repeat(Math.max(1, inner - title.length - 3))}${theme.sub}esc${RST}`));
+      box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
+      const shown =
+        m.step === "apiKey"
+          ? "•".repeat(Math.min(m.query.length, inner - 2)) + `${theme.primary}█${RST}`
+          : truncPlain(m.query, inner - 1) + `${theme.primary}█${RST}`;
+      box.push(row(shown));
+      box.push(row(`${theme.sub}${m.step === "apiKey" ? "Hidden for screenshot safety" : "e.g. https://api.example.com/v1"}${RST}`));
+      box.push(row(`${theme.sub}enter save · esc back${RST}`));
+      box.push(botBorder);
+      return box;
+    }
+
+    const titleMap = {
+      models: "Search models",
+      themes: "Select theme",
+      connect: "Connect provider",
+      sessions: "Saved sessions",
+    };
+    const title = titleMap[m.type] || "Menu";
+    const escGap = Math.max(1, inner - title.length - 3);
+    box.push(row(`${BOLD}${theme.text}${title}${RST}${" ".repeat(escGap)}${theme.sub}esc${RST}`));
+    const searchStr = m.query ? `${theme.text}${truncPlain(m.query, inner - 2)}${theme.primary}█${RST}` : `${theme.sub}/ type to filter...${RST}`;
+    box.push(row(searchStr));
+    box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
+
+    const list = this.getModalFiltered();
+    const maxItems = Math.max(4, Math.min(9, rows - 10));
+    if (!list.length) {
+      box.push(row(`${theme.sub}${m.type === "models" && m.query ? `Enter → custom: ${truncPlain(m.query, inner - 16)}` : "Hech narsa topilmadi"}${RST}`));
+    } else {
+      const start = Math.max(0, Math.min(m.idx - Math.floor(maxItems / 2), list.length - maxItems));
+      list.slice(start, start + maxItems).forEach((it, i) => {
+        const isSel = start + i === m.idx;
+        let label = "";
+        if (m.type === "models") {
+          const badge = it.free ? " [free]" : "";
+          label = padPlain(truncPlain(it.id, inner - badge.length - 1), inner - badge.length - 1) + badge;
+        } else if (m.type === "themes") {
+          const tObj = THEMES[it.id];
+          if (isSel) {
+            label = padPlain(`● ${it.id}  ${it.desc}`, inner);
+          } else {
+            const sw = `${tObj.primary}██${tObj.accent}██${RST}`;
+            const txt = truncPlain(`${it.id}  ${it.desc}`, inner - 6);
+            box.push(row(`  ${sw} ${theme.text}${txt}${RST}`));
+            return;
+          }
+        } else if (m.type === "connect") {
+          label = padPlain(`${it.id} · ${it.note}`, inner);
+        } else {
+          label = padPlain(it.id, inner);
+        }
+
+        if (isSel) {
+          box.push(`${theme.surface}${theme.border}│${RST} ${theme.selBg}${theme.selFg}${BOLD}${padPlain(label, inner)}${RST} ${theme.border}│${RST}`);
+        } else {
+          box.push(row(`${theme.text}${label}${RST}`));
+        }
+      });
+    }
+
+    const foot =
+      m.type === "models"
+        ? `${m.status || ""} · ↑↓ move · enter select`
+        : m.type === "connect"
+        ? `Key saved masked · ${maskApiKey(this.handlers.getConfig().apiKey)}`
+        : "↑↓ move · enter select · esc close";
+    box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
+    box.push(row(`${theme.sub}${truncPlain(foot, inner)}${RST}`));
+    box.push(botBorder);
+    return box;
+  }
+
+  render() {
+    if (!this.active) return;
+    const cols = Math.max(36, (process.stdout.columns || 44) - 1);
+    const rows = Math.max(16, process.stdout.rows || 28);
+    const theme = this.theme;
+    const cfg = this.handlers.getConfig();
+
+    const frame = [];
+    const footerLeft = `${theme.ok}⊙${RST} ${theme.sub}${this.handlers.getMcpCount()} MCP${RST}`;
+    const footerRight = `${theme.sub}${cfg.provider} · ${theme.primary}${theme.name}${RST}`;
+    const footerGap = Math.max(1, cols - 2 - visLen(footerLeft) - visLen(footerRight));
+    const footer = ` ${footerLeft}${" ".repeat(footerGap)}${footerRight}`;
+
+    const composer = this.buildComposerLines(cols, theme);
+    const palette = this.paletteOpen || (this.input.startsWith("/") && !this.input.includes(" "))
+      ? this.buildPaletteLines(cols, theme)
+      : [];
+
+    const confirmRows = this.confirmState
+      ? [
+          ` ${theme.surfaceHi}${theme.primary} ! ${BOLD}${truncPlain(this.confirmState.label, cols - 6)} ${RST}`,
+          ` ${theme.surface}${theme.sub}   ${truncPlain(this.confirmState.detail || "", cols - 6)} ${RST}`,
+          ` ${theme.surface}${theme.ok} [y] ruxsat  ${theme.err}[n] rad  ${theme.accent}[a] hammasi ${RST}`,
+        ]
+      : [];
+
+    const bottomReserve = composer.length + palette.length + confirmRows.length + 1;
+    const mainHeight = Math.max(4, rows - bottomReserve);
+
+    if (this.messages.length === 0) {
+      // OpenCode-style centered empty home screen
+      const wm = buildBigWordmark(theme, cols);
+      const topPad = Math.max(1, Math.floor((mainHeight - wm.length - 1) / 2));
+      for (let i = 0; i < topPad; i++) frame.push("");
+      frame.push(...wm);
+      while (frame.length < mainHeight) frame.push("");
+    } else {
+      const hdrLeft = `${theme.sub}RE${BOLD}${theme.primary}CODE${RST}`;
+      const maxCtx = Number(cfg.contextLength || guessContextLength(cfg.model));
+      const pct = maxCtx > 0 ? Math.min(100, (this.usage.ctxTokens / maxCtx) * 100) : 0;
+      const cColor = pct >= 80 ? theme.err : pct >= 50 ? theme.primary : theme.ok;
+      const costStr = formatCost(this.usage.costUsd);
+      const hdrRight = `${cColor}${formatTokens(this.usage.ctxTokens)}/${formatTokens(maxCtx)}${theme.sub} · ${theme.primary}${costStr}${RST}`;
+      const hdrGap = Math.max(1, cols - 2 - visLen(hdrLeft) - visLen(hdrRight));
+      const header = ` ${hdrLeft}${" ".repeat(hdrGap)}${hdrRight}`;
+      const hdrRule = ` ${theme.border}${"─".repeat(Math.max(4, cols - 2))}${RST}`;
+      const chatH = Math.max(2, mainHeight - 2);
+      const chat = this.buildChatLines(cols, theme, chatH);
+      while (chat.length < chatH) chat.push("");
+      frame.push(header, hdrRule, ...chat);
+    }
+
+    frame.push(...confirmRows);
+    frame.push(...palette);
+    frame.push(...composer);
+    frame.push(footer);
+
+    // Overlay modal centered vertically/horizontally if open
+    if (this.modal) {
+      const box = this.buildModalOverlay(cols, rows, theme);
+      const startRow = Math.max(1, Math.floor((rows - box.length) / 2));
+      const boxW = visLen(box[0]);
+      const leftPad = Math.max(0, Math.floor((cols - boxW) / 2));
+      box.forEach((bLine, i) => {
+        if (startRow + i < rows - 1) {
+          frame[startRow + i] = " ".repeat(leftPad) + bLine;
+        }
+      });
+    }
+
+    // Repaint entire alternate screen cleanly in one write (zero flicker)
+    const out = "\x1b[H\x1b[2J" + frame.slice(0, rows).map((l) => l + "\x1b[K").join("\n");
+    process.stdout.write(out);
+  }
+}
