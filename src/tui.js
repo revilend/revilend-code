@@ -834,8 +834,14 @@ export class FullScreenTUI {
       this.render();
       return;
     }
-    // Ctrl+T expands/collapses thought blocks (+ 1 thought / - Thought)
+    // Ctrl+T cycles reasoning effort (auto -> low -> medium -> high -> off)
     if (s === "\x14") {
+      const next = this.handlers.cycleEffort ? this.handlers.cycleEffort() : "auto";
+      this.flash(`Effort: ${next}`, 1600);
+      return;
+    }
+    // Ctrl+O expands/collapses thought blocks (+ 1 thought / - Thought)
+    if (s === "\x0f") {
       this.thinkExpanded = !this.thinkExpanded;
       this.flash(`Thoughts: ${this.thinkExpanded ? "expanded" : "collapsed"}`, 1600);
       return;
@@ -1334,7 +1340,7 @@ export class FullScreenTUI {
         const msStr = msg.ms ? ` · ${msg.ms}ms` : "";
         const expanded = this.thinkExpanded || msg.live;
         if (!expanded) {
-          lines.push(`  ${theme.sub}${DIM}+ 1 thought${msStr}  (ctrl+t)${RST}`);
+          lines.push(`  ${theme.sub}${DIM}+ 1 thought${msStr}  (ctrl+o)${RST}`);
         } else {
           lines.push(`  ${theme.sub}${DIM}- Thought${msStr}${msg.live ? "..." : ""}${RST}`);
           const wrapped = wrapWords(body, textW - 2);

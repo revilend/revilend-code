@@ -24,7 +24,7 @@ import { repairToolName, parseAndRepairArgs, isContextOverflowError, estimateCon
 import { EXECUTE_SCHEMA, SUBAGENT_SCHEMA, buildCompactMcpCatalog, runCodeMode, runSubagent } from "../src/codemode.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.19.0";
+const VERSION = "0.19.1";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -394,7 +394,15 @@ async function startInteractiveTui(cfg, root, opts) {
     onAbort: () => {
       if (activeAbort) activeAbort.abort();
     },
-    clearChat: () => {
+    cycleEffort: () => {
+        const order = ["auto", "low", "medium", "high", "off"];
+        const cur = String(cfg.effort || "auto").toLowerCase();
+        const next = order[(order.indexOf(cur) + 1) % order.length];
+        cfg.effort = next;
+        saveConfig(cfg);
+        return next;
+      },
+      clearChat: () => {
       autoSave();
       currentSessionId = null;
       currentSessionTitle = null;
@@ -1290,7 +1298,7 @@ async function startInteractiveTui(cfg, root, opts) {
       redoStack = [];
       pushHistory(text);
       const expanded = expandFileMentions(activeRoot, text);
-      const mcpCatalog = cfg.codemode ? buildCompactMcpCatalog(mcp.getToolSchemas()) : "";
+      const mcpCatalog = cfg.codemode ? `${buildCompactMcpCatalog(mcp.getToolSchemas())}\n- Batch independent tool calls in one execute script with Promise.allSettled; run edits plus verification in the same script when ready.` : "";
       apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode, cfg.lang) + (mcpCatalog ? `\n\n${mcpCatalog}` : "") };
       apiMessages.push({ role: "user", content: expanded.content });
       tui.addMessage({ role: "user", text });
