@@ -17,11 +17,11 @@ import {
   renderThemeGallery,
   startSpinner,
 } from "../src/ui.js";
-import { executeTool, getGitBranch, startLiveServer, TOOL_SCHEMAS } from "../src/tools.js";
+import { executeTool, generateAgentsMd, getGitBranch, isAllowedPlanFile, startLiveServer, TOOL_SCHEMAS } from "../src/tools.js";
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.9.3";
+const VERSION = "0.10.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -88,7 +88,7 @@ function parseArgs(argv) {
 function buildSystemPrompt(root, mode) {
   const modeText =
     mode === "plan"
-      ? "MODE: PLAN (read-only). Inspect files and propose a concise plan. Do NOT edit files or run bash."
+      ? "MODE: PLAN (read-only). Inspect files and propose a concise plan. You may write Markdown plan files only inside .recode/plans/ or .opencode/plans/. Do NOT edit project files or run bash."
       : mode === "ask"
       ? "MODE: ASK (direct chat). Answer concisely without calling tools."
       : "MODE: BUILD. Inspect files before editing, make minimal clean edits, user approves every write/exec.";
@@ -245,7 +245,7 @@ async function runHeadlessPrompt(cfg, root, prompt, opts) {
           planMode: mode === "plan",
           autoYes: opts.yes,
           theme,
-          ask: async () => "n",
+          askConfirm: async () => false,
         });
         messages.push({ role: "tool", tool_call_id: tc.id, content: String(res).slice(0, 6000) });
       }
@@ -273,6 +273,8 @@ async function startInteractiveTui(cfg, root, opts) {
   let sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
   let currentSessionId = null;
   let currentSessionTitle = null;
+  let undoStack = [];
+  let redoStack = [];
   const autoSave = () => {
     const savedId = saveSession(apiMessages, cfg, activeRoot, {
       id: currentSessionId || makeSessionId(),
@@ -304,6 +306,8 @@ async function startInteractiveTui(cfg, root, opts) {
       autoSave();
       currentSessionId = null;
       currentSessionTitle = null;
+      undoStack = [];
+      redoStack = [];
       apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id) }];
       sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
       tui.setUsage(sessionUsage);
@@ -349,6 +353,8 @@ async function startInteractiveTui(cfg, root, opts) {
       } else {
         sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
       }
+      undoStack = [];
+      redoStack = [];
       tui.setUsage(sessionUsage);
       tui.scrollOffset = 0;
       tui.messages = [];
@@ -365,6 +371,84 @@ async function startInteractiveTui(cfg, root, opts) {
     onSlash: async (cmdLine) => {
       const [cmd, ...rest] = cmdLine.trim().split(/\s+/);
       const arg = rest.join(" ").trim();
+      if (cmd === "/init") {
+        const agentsPath = path.join(activeRoot, "AGENTS.md");
+        const force = arg.toLowerCase() === "force" || arg === "--force";
+        if (fs.existsSync(agentsPath) && !force) {
+          tui.addMessage({
+            role: "system",
+            text: "AGENTS.md allaqachon bor. Qayta yozish uchun: /init force",
+          });
+          return;
+        }
+        const md = generateAgentsMd(activeRoot);
+        fs.writeFileSync(agentsPath, md, "utf8");
+        apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id) };
+        tui.addMessage({ role: "code", title: "AGENTS.md", text: md.trim() });
+        tui.flash("AGENTS.md yaratildi va yuklandi");
+        return;
+      }
+      if (cmd === "/undo") {
+        const snap = undoStack.pop();
+        if (!snap) {
+          tui.flash("Qaytaradigan oxirgi qadam yo'q");
+          return;
+        }
+        const forwardFiles = [];
+        for (let i = snap.fileChanges.length - 1; i >= 0; i--) {
+          const fc = snap.fileChanges[i];
+          const curExisted = fs.existsSync(fc.target);
+          const curContent = curExisted ? fs.readFileSync(fc.target, "utf8") : "";
+          forwardFiles.push({ target: fc.target, relPath: fc.relPath, existed: curExisted, content: curContent });
+          if (fc.existed) {
+            fs.mkdirSync(path.dirname(fc.target), { recursive: true });
+            fs.writeFileSync(fc.target, fc.prevContent, "utf8");
+          } else if (fs.existsSync(fc.target)) {
+            fs.unlinkSync(fc.target);
+          }
+        }
+        const removedApi = apiMessages.slice(snap.apiLen);
+        const removedUi = tui.messages.slice(snap.uiLen);
+        apiMessages = apiMessages.slice(0, snap.apiLen);
+        tui.messages = tui.messages.slice(0, snap.uiLen);
+        redoStack.push({
+          apiLen: snap.apiLen,
+          uiLen: snap.uiLen,
+          userText: snap.userText,
+          removedApi,
+          removedUi,
+          forwardFiles,
+          origChanges: snap.fileChanges,
+        });
+        if (snap.userText) tui.input = snap.userText;
+        autoSave();
+        const fileCount = snap.fileChanges.length;
+        tui.flash(fileCount ? `/undo: ${fileCount} fayl qaytarildi` : "/undo: oxirgi xabar qaytarildi");
+        tui.render();
+        return;
+      }
+      if (cmd === "/redo") {
+        const r = redoStack.pop();
+        if (!r) {
+          tui.flash("Tiklaydigan qadam yo'q");
+          return;
+        }
+        for (const ff of r.forwardFiles) {
+          if (ff.existed) {
+            fs.mkdirSync(path.dirname(ff.target), { recursive: true });
+            fs.writeFileSync(ff.target, ff.content, "utf8");
+          } else if (fs.existsSync(ff.target)) {
+            fs.unlinkSync(ff.target);
+          }
+        }
+        apiMessages.push(...r.removedApi);
+        tui.messages.push(...r.removedUi);
+        undoStack.push({ apiLen: r.apiLen, uiLen: r.uiLen, userText: r.userText, fileChanges: r.origChanges });
+        autoSave();
+        tui.flash("/redo: qayta tiklandi");
+        tui.render();
+        return;
+      }
       if (cmd === "/save") {
         if (arg) currentSessionTitle = arg;
         const id = saveSession(apiMessages, cfg, activeRoot, {
@@ -479,6 +563,11 @@ async function startInteractiveTui(cfg, root, opts) {
       tui.addMessage({ role: "system", text: `Noma'lum buyruq: ${cmd}. / yozib ro'yxatni ko'ring.` });
     },
     onPrompt: async (text, mode) => {
+      const turnSnap = { apiLen: apiMessages.length, uiLen: tui.messages.length, userText: text, fileChanges: [] };
+      const touchedTargets = new Set();
+      undoStack.push(turnSnap);
+      if (undoStack.length > 20) undoStack.shift();
+      redoStack = [];
       apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode) };
       apiMessages.push({ role: "user", content: text });
       tui.addMessage({ role: "user", text });
@@ -589,9 +678,11 @@ async function startInteractiveTui(cfg, root, opts) {
             }
 
             // Show live code / diff / command card BEFORE executing!
-            if (name === "edit_file" && (parsedArgs.old_str !== undefined || parsedArgs.new_str !== undefined)) {
-              const oldLines = String(parsedArgs.old_str || "").split("\n").map((l) => `- ${l}`);
-              const newLines = String(parsedArgs.new_str || "").split("\n").map((l) => `+ ${l}`);
+            if (name === "edit_file" && (parsedArgs.old_text !== undefined || parsedArgs.new_text !== undefined || parsedArgs.old_str !== undefined || parsedArgs.new_str !== undefined)) {
+              const oTxt = parsedArgs.old_text ?? parsedArgs.old_str ?? "";
+              const nTxt = parsedArgs.new_text ?? parsedArgs.new_str ?? "";
+              const oldLines = String(oTxt).split("\n").map((l) => `- ${l}`);
+              const newLines = String(nTxt).split("\n").map((l) => `+ ${l}`);
               tui.addMessage({ role: "diff", title: `edit_file · ${parsedArgs.path || ""}`, text: [...oldLines, ...newLines].join("\n") });
             } else if (name === "write_file" && parsedArgs.content) {
               tui.addMessage({ role: "code", title: `write_file · ${parsedArgs.path || ""}`, text: String(parsedArgs.content) });
@@ -602,10 +693,13 @@ async function startInteractiveTui(cfg, root, opts) {
               tui.addMessage({ role: "code", title: name.replace(/^mcp__/, "mcp · ").replace(/__/g, " "), text: String(codeArg) });
             }
 
+            const isPlanWrite =
+              mode === "plan" &&
+              (name === "write_file" || name === "edit_file") &&
+              isAllowedPlanFile(activeRoot, parsedArgs.path || "");
             const needsConfirm =
               !autoYes &&
-              mode === "build" &&
-              (name === "write_file" || name === "edit_file" || name === "run_bash" || mcp.hasTool(name));
+              ((mode === "build" && (name === "write_file" || name === "edit_file" || name === "run_bash" || mcp.hasTool(name))) || isPlanWrite);
 
             if (needsConfirm) {
               tui.stopBusy();
@@ -632,7 +726,18 @@ async function startInteractiveTui(cfg, root, opts) {
                   planMode: mode === "plan",
                   autoYes: true,
                   theme: getTheme(cfg.theme),
-                  ask: async () => "y",
+                  askConfirm: async () => true,
+                  onBeforeWrite: (info) => {
+                    if (!touchedTargets.has(info.target)) {
+                      touchedTargets.add(info.target);
+                      turnSnap.fileChanges.push({
+                        target: info.target,
+                        relPath: info.relPath,
+                        existed: info.existed,
+                        prevContent: info.prevContent,
+                      });
+                    }
+                  },
                 });
             const resStr = String(result);
             const shortRes = resStr.replace(/\s+/g, " ").slice(0, 70);

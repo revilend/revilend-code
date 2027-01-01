@@ -28,6 +28,71 @@ export function safeResolve(root, relPath) {
   return target;
 }
 
+
+export function isAllowedPlanFile(root, relPath) {
+  try {
+    const abs = safeResolve(root, relPath);
+    const rel = path.relative(path.resolve(root), abs).replace(/\\/g, "/");
+    if (!rel.toLowerCase().endsWith(".md")) return false;
+    return rel.startsWith(".recode/plans/") || rel.startsWith(".opencode/plans/");
+  } catch {
+    return false;
+  }
+}
+
+export function generateAgentsMd(root) {
+  const name = path.basename(path.resolve(root));
+  const stack = [];
+  const has = (p) => fs.existsSync(path.join(root, p));
+  if (has("project.godot")) stack.push("Godot Engine (GDScript)");
+  if (has("package.json")) stack.push("Node.js / JavaScript");
+  if (has("pyproject.toml") || has("requirements.txt")) stack.push("Python");
+  if (has("Cargo.toml")) stack.push("Rust");
+  if (has("index.html")) stack.push("HTML / Web");
+  if (has(".github/workflows")) stack.push("GitHub Actions CI");
+
+  let scripts = [];
+  if (has("package.json")) {
+    try {
+      const pj = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+      if (pj.scripts && typeof pj.scripts === "object") {
+        scripts = Object.entries(pj.scripts).map(([k, v]) => `- \`npm run ${k}\` — \`${v}\``);
+      }
+    } catch {}
+  }
+
+  const topEntries = [];
+  try {
+    for (const e of fs.readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (IGNORED.has(e.name)) continue;
+      topEntries.push(`- ${e.isDirectory() ? e.name + "/" : e.name}`);
+      if (topEntries.length >= 25) break;
+    }
+  } catch {}
+
+  const lines = [
+    `# AGENTS.md — ${name}`,
+    "",
+    "## Stack",
+    ...(stack.length ? stack.map((s) => `- ${s}`) : ["- General repository"]),
+    "",
+    "## Structure",
+    ...(topEntries.length ? topEntries : ["- (empty)"]),
+  ];
+  if (scripts.length) {
+    lines.push("", "## Commands", ...scripts);
+  }
+  lines.push(
+    "",
+    "## Guidelines",
+    "- Read existing files before editing; make minimal, focused changes.",
+    "- Use `Plan` mode (`Tab`) for architecture review before large edits.",
+    "- Verify changes with syntax checks or existing tests before finishing.",
+    "- Never hardcode API keys, passwords, keystores, or tokens."
+  );
+  return lines.join("\n") + "\n";
+}
+
 export function getGitBranch(root) {
   try {
     return execSync("git rev-parse --abbrev-ref HEAD", {
@@ -239,7 +304,7 @@ export function toolSearchText(root, args = {}) {
 }
 
 export async function executeTool(name, rawArgs, ctx) {
-  const { root, planMode, autoYes, askConfirm, theme } = ctx;
+  const { root, planMode, autoYes, askConfirm, theme, onBeforeWrite } = ctx;
   let args = {};
   try {
     args = rawArgs ? JSON.parse(rawArgs) : {};
@@ -264,18 +329,22 @@ export async function executeTool(name, rawArgs, ctx) {
       const url = String(args.url || "");
       if (!/^https?:\/\//i.test(url)) return "ERROR: faqat http/https ruxsat etiladi.";
       console.log(paint("  ├─ fetch ", theme.border) + paint(url, theme.sub));
-      const res = await fetch(url, { headers: { "User-Agent": "revilend-code/0.3.0" } });
+      const res = await fetch(url, { headers: { "User-Agent": "revilend-code/0.10.0" } });
       const text = (await res.text()).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
       return `HTTP ${res.status}\n${text.slice(0, 3500)}`;
     }
     if (name === "write_file") {
-      if (planMode) return "BLOCKED: PLAN rejimida fayl yozib bo'lmaydi (/agent ga o'ting).";
+      if (planMode && !isAllowedPlanFile(root, args.path)) {
+        return "BLOCKED: PLAN rejimida faqat .recode/plans/*.md yoki .opencode/plans/*.md yozish mumkin (Tab bilan Build rejimiga o'ting).";
+      }
       const target = safeResolve(root, args.path);
-      const old = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
+      const existed = fs.existsSync(target);
+      const old = existed ? fs.readFileSync(target, "utf8") : "";
       const next = String(args.content ?? "");
       console.log("");
       card(`write_file · ${args.path}`, formatDiffLines(old, next, theme), theme, theme.accent);
       if (!(await askConfirm("Saqlansinmi?", autoYes))) return "CANCELLED: rad etildi.";
+      if (typeof onBeforeWrite === "function") onBeforeWrite({ target, relPath: String(args.path), existed, prevContent: old, nextContent: next });
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, next, "utf8");
       const diag = syntaxCheck(target);
@@ -283,7 +352,9 @@ export async function executeTool(name, rawArgs, ctx) {
       return `OK: yozildi -> ${args.path}${diag ? ` | ${diag}` : ""}`;
     }
     if (name === "edit_file") {
-      if (planMode) return "BLOCKED: PLAN rejimida fayl tahrirlab bo'lmaydi (/agent ga o'ting).";
+      if (planMode && !isAllowedPlanFile(root, args.path)) {
+        return "BLOCKED: PLAN rejimida faqat .recode/plans/*.md yoki .opencode/plans/*.md tahrirlash mumkin (Tab bilan Build rejimiga o'ting).";
+      }
       const target = safeResolve(root, args.path);
       if (!fs.existsSync(target)) return `ERROR: fayl topilmadi -> ${args.path}`;
       const content = fs.readFileSync(target, "utf8");
@@ -296,6 +367,7 @@ export async function executeTool(name, rawArgs, ctx) {
       console.log("");
       card(`edit_file · ${args.path}`, formatDiffLines(content, updated, theme), theme, theme.accent);
       if (!(await askConfirm("Qollansinmi?", autoYes))) return "CANCELLED: rad etildi.";
+      if (typeof onBeforeWrite === "function") onBeforeWrite({ target, relPath: String(args.path), existed: true, prevContent: content, nextContent: updated });
       fs.writeFileSync(target, updated, "utf8");
       const diag = syntaxCheck(target);
       console.log(paint(`  ✓ tahrirlandi: ${args.path}${diag ? `  (${diag})` : ""}`, theme.ok));

@@ -1,15 +1,15 @@
 {
   "name": "revilend-code",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Zero-dependency OpenCode-style full-screen TUI AI coding agent built for Android Termux and narrow terminals. Live / command palette, searchable /models, 6 live themes, masked API key setup, and multi-provider support.",
   "type": "module",
   "bin": {
-    "revilend-code": "bin/rc.js",
-    "rc": "bin/rc.js"
+    "revilend-code": "./bin/rc.js",
+    "rc": "./bin/rc.js"
   },
   "files": [
-    "bin",
-    "src",
+    "bin/",
+    "src/",
     "README.md",
     "LICENSE"
   ],
@@ -39,7 +39,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/revilend/revilend-code.git"
+    "url": "https://github.com/revilend/revilend-code.git"
   },
   "homepage": "https://github.com/revilend/revilend-code#readme"
 }
