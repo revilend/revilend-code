@@ -287,7 +287,7 @@ export async function fetchModels(cfg) {
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.12.0" };
+    const headers = { "User-Agent": "revilend-code/0.14.0" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -348,7 +348,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.12.0",
+    "User-Agent": "revilend-code/0.14.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -402,7 +402,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   const headers = {
     "Content-Type": "application/json",
     "Accept": "text/event-stream",
-    "User-Agent": "revilend-code/0.12.0",
+    "User-Agent": "revilend-code/0.14.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -553,4 +553,19 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
     ttftMs,
     decodeMs,
   };
+}
+
+export async function probeOllama(timeoutMs = 700) {
+  try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    const res = await fetch("http://127.0.0.1:11434/api/tags", { signal: ac.signal });
+    clearTimeout(timer);
+    if (!res.ok) return { online: false, models: [] };
+    const json = await res.json();
+    const models = Array.isArray(json.models) ? json.models.map((m) => m.name || m.model).filter(Boolean) : [];
+    return { online: true, models };
+  } catch {
+    return { online: false, models: [] };
+  }
 }

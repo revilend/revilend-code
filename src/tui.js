@@ -151,6 +151,13 @@ export const SLASH_COMMANDS = [
   { cmd: "/init", desc: "Generate AGENTS.md project map" },
   { cmd: "/compact", desc: "Compress older chat context" },
   { cmd: "/copy", desc: "Copy last reply (or /copy code)" },
+  { cmd: "/review", desc: "Secret scan + AI git diff review" },
+  { cmd: "/export", desc: "Export chat to Markdown file" },
+  { cmd: "/doctor", desc: "Check Node, Git, keys, MCP & Ollama" },
+  { cmd: "/lang", desc: "Switch language (uz | en)" },
+  { cmd: "/resume", desc: "Resume latest or named session" },
+  { cmd: "/run", desc: "Run shell command (or /run fix ...)" },
+  { cmd: "/commit", desc: "AI git commit message (/commit apply)" },
   { cmd: "/undo", desc: "Undo last turn & restore files" },
   { cmd: "/redo", desc: "Redo last undone turn" },
   { cmd: "/new", desc: "New chat (auto-saves current)" },
@@ -1098,7 +1105,8 @@ export class FullScreenTUI {
     // Input line: crisp › prompt chevron + visible cursor + dim placeholder
     let inputLine;
     if (!this.input && !this.busy) {
-      const ph = truncPlain("Xabar yozing... (/ menyu)", contentW - 4);
+      const phText = cfg.lang === "en" ? "Ask anything... (/ menu)" : "Xabar yozing... (/ menyu)";
+      const ph = truncPlain(phText, contentW - 4);
       inputLine = `${BOLD}${modeColor}›${RST} ${modeColor}█${RST}${theme.sub}${ph}${RST}`;
     } else if (this.busy) {
       const dots = ["▖", "▘", "▝", "▗", "▖", "▘", "▝", "▗"];

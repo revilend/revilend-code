@@ -7,7 +7,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 
 import { getTheme, THEMES, BOLD, DIM } from "../src/themes.js";
-import { PROVIDERS, resolveApiKey, maskApiKey, guessContextLength, prettifyModelName, callChatCompletion, streamChatCompletion } from "../src/providers.js";
+import { PROVIDERS, resolveApiKey, maskApiKey, guessContextLength, prettifyModelName, probeOllama, callChatCompletion, streamChatCompletion } from "../src/providers.js";
 import {
   card,
   formatDiffLines,
@@ -21,7 +21,7 @@ import { copyToClipboard, executeTool, generateAgentsMd, getGitBranch, isAllowed
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.12.0";
+const VERSION = "0.14.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -102,6 +102,7 @@ function loadConfig() {
         apiKey: apiKeys[provider] || parsed.apiKey || "",
         apiKeys,
         favoriteModels: favs,
+        lang: parsed.lang === "en" ? "en" : "uz",
         theme: parsed.theme && THEMES[parsed.theme] ? parsed.theme : "midnight",
       };
     }
@@ -113,6 +114,7 @@ function loadConfig() {
     apiKey: "",
     apiKeys: {},
     favoriteModels: [],
+    lang: "uz",
     theme: "midnight",
   };
 }
@@ -137,7 +139,7 @@ function parseArgs(argv) {
   return opts;
 }
 
-function buildSystemPrompt(root, mode) {
+function buildSystemPrompt(root, mode, lang = "uz") {
   const modeText =
     mode === "plan"
       ? "MODE: PLAN (read-only). Inspect files and propose a concise plan. You may write Markdown plan files only inside .recode/plans/ or .opencode/plans/. Do NOT edit project files or run bash."
@@ -147,9 +149,9 @@ function buildSystemPrompt(root, mode) {
   const parts = [
     `You are revilend-code v${VERSION}, a concise, practical AI coding agent running inside ${root}.`,
     modeText,
-    "The user speaks Uzbek (O'zbekcha) by default. Always reply in natural Uzbek unless the user clearly writes in another language. If the user writes \"salom\", reply in Uzbek (never Spanish).",
+    lang === "en" ? "Reply concisely in English unless the user writes in another language." : "The user speaks Uzbek (O'zbekcha) by default. Always reply in natural Uzbek unless the user clearly writes in another language. If the user writes \"salom\", reply in Uzbek (never Spanish).",
   ];
-  for (const rel of ["AGENTS.md", path.join(".revilend", "memory.md")]) {
+  for (const rel of ["RECODE.md", "AGENTS.md", path.join(".revilend", "memory.md")]) {
     const fp = path.join(root, rel);
     if (fs.existsSync(fp)) {
       parts.push(`\n${rel}:\n${fs.readFileSync(fp, "utf8").slice(0, 3500)}`);
@@ -312,7 +314,7 @@ async function runHeadlessPrompt(cfg, root, prompt, opts) {
 
 async function startInteractiveTui(cfg, root, opts) {
   let activeRoot = root;
-  let apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, opts.plan ? "plan" : "build") }];
+  let apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, opts.plan ? "plan" : "build", cfg.lang) }];
   let autoYes = Boolean(opts.yes);
   let liveServer = null;
   let showThinking = true;
@@ -338,6 +340,8 @@ async function startInteractiveTui(cfg, root, opts) {
     return savedId;
   };
 
+  let loadSessionRef = null;
+  let submitPromptRef = null;
   const tui = new FullScreenTUI({
     getConfig: () => cfg,
     getShortCwd: () => shortCwd(activeRoot),
@@ -375,7 +379,7 @@ async function startInteractiveTui(cfg, root, opts) {
       currentSessionTitle = null;
       undoStack = [];
       redoStack = [];
-      apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id) }];
+      apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) }];
       sessionUsage = { inTokens: 0, outTokens: 0, ctxTokens: 0, costUsd: 0, requests: 0 };
       tui.setUsage(sessionUsage);
     },
@@ -410,7 +414,7 @@ async function startInteractiveTui(cfg, root, opts) {
       }
       saveConfig(cfg);
     },
-    loadSessionById: (id) => {
+    loadSessionById: (loadSessionRef = (id) => {
       autoSave();
       const data = readSession(id);
       if (!data) return;
@@ -442,7 +446,7 @@ async function startInteractiveTui(cfg, root, opts) {
           else if (m.role === "assistant" && m.content) tui.addMessage({ role: "assistant", text: m.content });
         }
       }
-    },
+    }),
     onSlash: async (cmdLine) => {
       const [cmd, ...rest] = cmdLine.trim().split(/\s+/);
       const arg = rest.join(" ").trim();
@@ -458,7 +462,7 @@ async function startInteractiveTui(cfg, root, opts) {
         }
         const md = generateAgentsMd(activeRoot);
         fs.writeFileSync(agentsPath, md, "utf8");
-        apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id) };
+        apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) };
         tui.addMessage({ role: "code", title: "AGENTS.md", text: md.trim() });
         tui.flash("AGENTS.md yaratildi va yuklandi");
         return;
@@ -703,9 +707,210 @@ async function startInteractiveTui(cfg, root, opts) {
         tui.flash(`Siqildi: ${formatTokens(beforeTok)} → ${formatTokens(afterTok)}`);
         return;
       }
-      tui.addMessage({ role: "system", text: `Noma'lum buyruq: ${cmd}. / yozib ro'yxatni ko'ring.` });
+      if (cmd === "/resume") {
+        const list = listSessions().filter((s) => s.id !== currentSessionId);
+        if (!list.length) {
+          tui.addMessage({ role: "system", text: cfg.lang === "en" ? "No saved sessions to resume yet." : "Davom ettirish uchun saqlangan sessiya yo'q." });
+          return;
+        }
+        const q = arg.trim().toLowerCase();
+        const hit = q ? list.find((s) => (s.id || "").toLowerCase().includes(q) || (s.title || "").toLowerCase().includes(q)) : list[0];
+        if (!hit) {
+          tui.addMessage({ role: "system", text: cfg.lang === "en" ? `Session not found: ${arg}` : `Sessiya topilmadi: ${arg}` });
+          return;
+        }
+        if (loadSessionRef) loadSessionRef(hit.id);
+        tui.flash(`Resumed: ${hit.title || hit.id}`);
+        return;
+      }
+      if (cmd === "/run") {
+        let autoFix = false;
+        let shellCmd = arg.trim();
+        if (shellCmd.startsWith("fix ")) {
+          autoFix = true;
+          shellCmd = shellCmd.slice(4).trim();
+        }
+        if (!shellCmd) {
+          tui.addMessage({ role: "system", text: cfg.lang === "en" ? "Usage: /run <command> or /run fix <command>" : "Ishlatish: /run <buyruq> yoki /run fix <buyruq>" });
+          return;
+        }
+        let out = "";
+        let ok = true;
+        try {
+          out = execSync(shellCmd, { cwd: activeRoot, encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+        } catch (e) {
+          ok = false;
+          out = `${e.stdout || ""}${e.stderr || ""}${e.message || ""}`;
+        }
+        const trimmed = (out || "(no output)").trim().slice(0, 3500);
+        tui.addMessage({ role: "tool", ok, text: `$ ${shellCmd} (${ok ? "ok" : "error"})` });
+        tui.addMessage({ role: "code", title: shellCmd, text: trimmed });
+        if (!ok && autoFix) {
+          if (submitPromptRef) await submitPromptRef(`Fix this command error.\nCommand: ${shellCmd}\nOutput:\n${trimmed}`, tui.mode.id);
+        }
+        return;
+      }
+      if (cmd === "/commit") {
+        const doApply = arg.trim().toLowerCase() === "apply";
+        let diff = "";
+        let staged = true;
+        try {
+          diff = execSync("git diff --cached --no-color", { cwd: activeRoot, encoding: "utf8", timeout: 5000 }).trim();
+          if (!diff) {
+            staged = false;
+            diff = execSync("git diff --no-color", { cwd: activeRoot, encoding: "utf8", timeout: 5000 }).trim();
+          }
+        } catch (e) {
+          tui.addMessage({ role: "tool", ok: false, text: `git diff xato: ${e.message}` });
+          return;
+        }
+        if (!diff) {
+          tui.addMessage({ role: "system", text: cfg.lang === "en" ? "No git changes for commit message." : "Commit uchun git o'zgarishlari yo'q." });
+          return;
+        }
+        tui.startBusy(cfg.lang === "en" ? "Drafting commit message..." : "Commit xabari yozilmoqda...");
+        try {
+          const resp = await callChatCompletion(
+            cfg,
+            [
+              { role: "system", content: "Write ONLY one concise Conventional Commit message line (max 72 chars, e.g. feat(tui): add /run command). No quotes, no markdown, no extra text." },
+              { role: "user", content: diff.slice(0, 6000) },
+            ],
+            [],
+            {}
+          );
+          tui.stopBusy();
+          const msg = (resp.content || "").split("\n")[0].replace(/^["'`]+|["'`]+$/g, "").trim();
+          if (!msg) {
+            tui.addMessage({ role: "tool", ok: false, text: "Commit message empty." });
+            return;
+          }
+          if (doApply) {
+            if (!staged) execSync("git add -A", { cwd: activeRoot, timeout: 5000 });
+            execSync(`git commit -m ${JSON.stringify(msg)}`, { cwd: activeRoot, encoding: "utf8", timeout: 8000 });
+            tui.addMessage({ role: "tool", ok: true, text: `Committed: ${msg}` });
+            tui.flash(`Committed: ${msg}`);
+          } else {
+            tui.addMessage({ role: "assistant", text: `\`${msg}\`\n\nApply: \`/commit apply\`` });
+          }
+        } catch (e) {
+          tui.stopBusy();
+          tui.addMessage({ role: "tool", ok: false, text: `Commit xato: ${e.message}` });
+        }
+        return;
+      }
+      if (cmd === "/lang") {
+        const next = arg.toLowerCase();
+        if (next === "uz" || next === "en") {
+          cfg.lang = next;
+          saveConfig(cfg);
+          apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) };
+          tui.flash(next === "en" ? "Language: English" : "Til: O'zbekcha");
+        } else {
+          tui.addMessage({ role: "system", text: `Lang: ${cfg.lang} — /lang uz | /lang en` });
+        }
+        return;
+      }
+      if (cmd === "/doctor") {
+        const lines = [];
+        const nodeVer = process.version;
+        const nodeMajor = Number(nodeVer.replace(/^v/, "").split(".")[0] || 0);
+        lines.push(`${nodeMajor >= 18 ? "✓" : "○"} Node.js: ${nodeVer}`);
+        const hasBin = (b) => {
+          try { execSync(`command -v ${b}`, { stdio: "ignore", timeout: 1000 }); return true; } catch { return false; }
+        };
+        lines.push(`${hasBin("git") ? "✓" : "○"} git: ${hasBin("git") ? "ok" : "topilmadi"}`);
+        const clip = hasBin("termux-clipboard-set") ? "termux-clipboard-set" : hasBin("wl-copy") ? "wl-copy" : hasBin("xclip") ? "xclip" : hasBin("pbcopy") ? "pbcopy" : "OSC 52 fallback";
+        lines.push(`✓ Clipboard: ${clip}`);
+        const savedKeys = Object.entries(cfg.apiKeys || {}).filter(([, v]) => v && String(v).trim()).map(([k, v]) => `${k}(${maskApiKey(v)})`);
+        lines.push(`${savedKeys.length ? "✓" : "○"} API keys: ${savedKeys.length ? savedKeys.join(", ") : "yo'q (/connect)"}`);
+        lines.push(`${mcpSummary.online ? "✓" : "○"} MCP: ${mcpSummary.online}/${mcpSummary.total} online (${mcpSummary.toolCount} tool)`);
+        const ollama = await probeOllama(700);
+        lines.push(`${ollama.online ? "✓" : "○"} Ollama: ${ollama.online ? `online (${ollama.models.length} model)` : "offline (127.0.0.1:11434)"}`);
+        lines.push(`✓ Mode/Lang: ${tui.mode.label} · ${cfg.lang} · ${cfg.theme}`);
+        tui.addMessage({ role: "assistant", text: `### RECODE Doctor (v${VERSION})\n\n` + lines.map((l) => `- ${l}`).join("\n") });
+        return;
+      }
+      if (cmd === "/export") {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        const rawName = arg ? (arg.endsWith(".md") ? arg : `${arg}.md`) : `recode-export-${stamp}.md`;
+        try {
+          const target = safeResolve(activeRoot, rawName);
+          const md = [
+            `# ${currentSessionTitle || "RECODE Session"}`,
+            "",
+            `- **Date:** ${new Date().toISOString()}`,
+            `- **Model:** \`${cfg.model}\` (${cfg.provider})`,
+            `- **Tokens:** in ${formatTokens(sessionUsage.inTokens)} · out ${formatTokens(sessionUsage.outTokens)}`,
+            "",
+          ];
+          for (const m of tui.messages) {
+            if (m.role === "user") md.push(`## User\n\n${m.text}\n`);
+            else if (m.role === "assistant") md.push(`## Assistant\n\n${m.text}\n`);
+            else if (m.role === "code") md.push(`\`\`\`\n// ${m.title || "code"}\n${m.text}\n\`\`\`\n`);
+            else if (m.role === "diff") md.push(`\`\`\`diff\n${m.text}\n\`\`\`\n`);
+          }
+          fs.writeFileSync(target, md.join("\n"), "utf8");
+          tui.flash(`Exported: ${path.relative(activeRoot, target)}`);
+          tui.addMessage({ role: "tool", ok: true, text: `Exported → ${path.relative(activeRoot, target)}` });
+        } catch (e) {
+          tui.addMessage({ role: "tool", ok: false, text: `Export xato: ${e.message}` });
+        }
+        return;
+      }
+      if (cmd === "/review") {
+        let diff = "";
+        try {
+          diff = execSync("git diff --no-color", { cwd: activeRoot, encoding: "utf8", timeout: 5000 }).trim();
+          if (!diff) diff = execSync("git diff --cached --no-color", { cwd: activeRoot, encoding: "utf8", timeout: 5000 }).trim();
+        } catch (e) {
+          tui.addMessage({ role: "tool", ok: false, text: `git diff xato: ${e.message}` });
+          return;
+        }
+        if (!diff) {
+          tui.addMessage({ role: "system", text: cfg.lang === "en" ? "No uncommitted git changes to review." : "Tekshirish uchun git diff o'zgarishlari yo'q." });
+          return;
+        }
+        const leakPatterns = [
+          { name: "OpenAI/OpenRouter Key", re: /\bsk-(?:or-v1-|proj-)?[A-Za-z0-9_-]{20,}/ },
+          { name: "Google API Key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+          { name: "GitHub Token", re: /\bgh[pousr]_[A-Za-z0-9]{25,}/ },
+          { name: "Private Key Block", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+        ];
+        const leaks = [];
+        for (const line of diff.split("\n")) {
+          if (!line.startsWith("+") || line.startsWith("+++")) continue;
+          for (const lp of leakPatterns) {
+            if (lp.re.test(line)) leaks.push(lp.name);
+          }
+        }
+        const leakBanner = leaks.length ? `⚠ Possible secret leak detected in diff: ${[...new Set(leaks)].join(", ")}\n\n` : "";
+        tui.startBusy(cfg.lang === "en" ? "Reviewing git diff..." : "git diff tekshirilmoqda...");
+        try {
+          const resp = await callChatCompletion(
+            cfg,
+            [
+              { role: "system", content: buildSystemPrompt(activeRoot, "ask", cfg.lang) },
+              {
+                role: "user",
+                content: `Review this git diff briefly for real bugs, security risks, and performance issues. Give max 6 concise bullets:\n\n${diff.slice(0, 6000)}`,
+              },
+            ],
+            [],
+            { disableTools: true, maxRetries: 1 }
+          );
+          const text = String(resp.choices?.[0]?.message?.content || "").trim();
+          tui.addMessage({ role: "assistant", text: leakBanner + (text || "OK — muammo topilmadi.") });
+        } catch (e) {
+          tui.addMessage({ role: "tool", ok: false, text: leakBanner + e.message });
+        } finally {
+          tui.stopBusy();
+        }
+        return;
+      }
+      tui.addMessage({ role: "system", text: cfg.lang === "en" ? `Unknown command: ${cmd}. Type / to browse.` : `Noma'lum buyruq: ${cmd}. / yozib ro'yxatni ko'ring.` });
     },
-    onPrompt: async (text, mode) => {
+    onPrompt: (submitPromptRef = async (text, mode) => {
       const turnSnap = { apiLen: apiMessages.length, uiLen: tui.messages.length, userText: text, fileChanges: [] };
       const touchedTargets = new Set();
       undoStack.push(turnSnap);
@@ -713,7 +918,7 @@ async function startInteractiveTui(cfg, root, opts) {
       redoStack = [];
       pushHistory(text);
       const expanded = expandFileMentions(activeRoot, text);
-      apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode) };
+      apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode, cfg.lang) };
       apiMessages.push({ role: "user", content: expanded.content });
       tui.addMessage({ role: "user", text });
       if (expanded.attached.length) {
@@ -910,7 +1115,7 @@ async function startInteractiveTui(cfg, root, opts) {
         activeAbort = null;
         tui.stopBusy();
       }
-    },
+    }),
   });
 
   if (opts.plan) tui.modeIdx = 1;

@@ -1,90 +1,85 @@
-<div align="center">
-
 # revilend-code (`rc`)
 
-**Zero-dependency, multi-theme AI coding agent built for Android Termux & desktop terminals.**
+Zero-dependency, OpenCode-style full-screen TUI AI coding agent built for **Android Termux** and desktop terminals.
 
-![npm](https://img.shields.io/badge/npm-revilend--code-CB3837?style=flat-square&logo=npm&logoColor=white)
-![Node](https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square&logo=node.js&logoColor=white)
-![Dependencies](https://img.shields.io/badge/Dependencies-0-10B981?style=flat-square)
-![Themes](https://img.shields.io/badge/Themes-6-F59E0B?style=flat-square)
-![License](https://img.shields.io/badge/License-MIT-38BDF8?style=flat-square)
-
-</div>
-
-Designed for **`~46-col` narrow Android Termux portrait screens** — zero bloated npm installs, TrueColor rounded cards, **6 live-switchable themes**, **10 AI providers + custom `/v1` endpoints**, safe diff approvals, sessions, project memory, live web preview, and Git undo.
-
-```text
-  █▀▄ █▀▀   revilend-code v0.4.0
-  █▀▄ █     AI coding agent for Termux
-
-╭─ workspace ──────────────────────────────────╮
-│  ● AGENT   openrouter · recursive/flint-v…   │
-│ dir my-project  git main  ui amber           │
-│ /help · /theme · /plan · /serve              │
-╰──────────────────────────────────────────────╯
-```
-
-## Themes (switch live with `/theme <name>`)
-
-| Theme | Style |
-| :--- | :--- |
-| `amber` | REVILEND gold & obsidian (default) |
-| `cyber` | Neon cyan & electric violet |
-| `matrix` | Classic hacker emerald |
-| `crimson` | ZULMAT horror crimson |
-| `nord` | Calm arctic frost blue |
-| `mono` | Clean high-contrast grayscale |
+[![npm version](https://img.shields.io/npm/v/revilend-code.svg)](https://www.npmjs.com/package/revilend-code)
+[![node](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ## Install
 
 ```bash
-# Via npm (after publish)
 npm install -g revilend-code
-
-# Or directly from GitHub
-npm install -g git+https://github.com/revilend/revilend-code.git
-
-# Try the UI without an API key
-rc --demo-ui
-rc --demo-ui --theme cyber
 ```
 
-## Supported Providers (any OpenAI-compatible API)
+Run inside any project folder:
 
-`openrouter` · `groq` · `gemini` · `openai` · `deepseek` · `mistral` · `alibaba` · `ollama` · `lmstudio` · `custom` (any `/v1` URL).
+```bash
+rc
+```
 
-Config is stored locally with `0600` permissions in `~/.config/revilend-code/config.json` (never committed).
+## Key Features (`v0.14.0`)
 
-## Tools & Safety
-
-- **`list_files`**, **`read_file`**, **`search_text`**, **`fetch_url`** (read-only)
-- **`write_file`**, **`edit_file`**, **`run_bash`** (always prompts `[y] Ha / [N] Yoq` with colored diff preview + automatic `node --check` / `py_compile` diagnostics)
-- Strict path-traversal guard blocking edits outside the active project root.
+- **OpenCode-style Full-Screen TUI:** Flicker-free alternate screen tuned for narrow **40-col Termux** portrait screens and wide desktop terminals.
+- **7 TrueColor Themes (`/themes`):** Live preview with **`midnight`** (OLED obsidian & electric sky), `amber`, `cyber`, `matrix`, `crimson`, `nord`, and `mono`.
+- **Smart Model Picker (`/models`):**
+  - Cleanly separates **Google** and **OpenRouter** with interactive tabs (`All · ★ · Google · OpenRouter · Free`, switch via `←/→` or `Tab`).
+  - Readable model names (`Gemma 4 26B`, `Flint v1.1`, `Nemotron 3 Ultra 550B`) with bottom raw-slug inspector and fixed-column context + `FREE` badges.
+  - Filters out non-chat media models (`lyria`, `whisper`, `embedding`, etc.).
+  - Press **`*`** to star favorite models (`★` tab & pinned to top).
+- **Multi-Provider `apiKeys` (`/connect`):** Save separate masked keys for OpenRouter, Google Gemini, Groq, OpenAI, DeepSeek, Mistral, Alibaba DashScope, Ollama, LM Studio, or any custom OpenAI-compatible `/v1` endpoint.
+- **Resilient Streaming & Real Speed Metrics:** SSE streaming with collapsible thinking (`Ctrl+T`), automatic **`429`/`5xx` retry backoff**, and separate **`TTFT` + decode `tok/s`** display.
+- **`@file` Context Autocomplete:** Type `@` inside the prompt to fuzzy-pick and auto-attach up to 3 project files.
+- **Safe Editing & Rollback:** `Build` / `Plan` / `Ask` modes (`Shift+Tab`), live diff previews before every write, approval prompt (`[y]/[n]/[a]`), and per-turn **`/undo` & `/redo`** file/message snapshots.
+- **Termux & Dev Workflows:**
+  - **`/doctor`** checks Node, Git, clipboard, saved API keys, MCP servers, and local **Ollama** (`127.0.0.1:11434`).
+  - **`/review`** runs local secret-leak detection + AI code review on `git diff`.
+  - **`/export [file.md]`** saves the current chat as a clean Markdown report.
+  - **`/compact`** compresses older conversation context to save tokens.
+  - **`/copy` (`/copy code`)** copies the last reply or code block via `termux-clipboard-set` or OSC 52.
+  - **`/lang uz|en`** switches UI & reply language between Uzbek and English.
+  - **`/init`** generates `AGENTS.md` with automatic stack detection (`Godot`, `Node.js`, `Python`, `Web`, `Rust`, `CI`).
+  - **Zero-dep MCP Client (`/mcp`):** Stdio JSON-RPC 2.0 support (including live Blender MCP).
 
 ## Commands
 
-| Command | Action |
-| :--- | :--- |
-| `/plan` · `/agent` | Toggle read-only architect vs editing mode |
-| `/theme [name]` | Open theme gallery or switch live |
-| `/provider [name]` | List or switch AI provider |
-| `/model [id]` | Change active model |
-| `/setup` | Interactive provider / API key / custom URL wizard |
-| `/serve [port]` | Live web preview (opens via `termux-open-url`) |
-| `/save` · `/sessions` · `/resume <id>` | Persistent session history |
-| `/compact` | Trim conversation context to last messages |
-| `/memory add <rule>` | Append persistent rule to `.revilend/memory.md` |
-| `/mcp` | Show configured `.revilend/mcp.json` servers |
-| `/diff` · `/undo` · `/commit <msg>` | Git helpers |
+| Command | Description |
+| --- | --- |
+| `/models` | Search models, switch tabs (`←/→`), star favorites (`*`) |
+| `/themes` | Live preview & save one of 7 TrueColor themes |
+| `/connect` | Configure provider & masked per-provider API keys |
+| `/agents` | Cycle `Build` / `Plan` / `Ask` mode (`Shift+Tab`) |
+| `/init [force]` | Generate `AGENTS.md` project guide |
+| `/undo` / `/redo` | Roll back or restore the last turn and modified files |
+| `/compact` | Summarize older messages to free context window |
+| `/copy [code]` | Copy last reply or code block to clipboard |
+| `/review` | Secret scan + AI review of `git diff` |
+| `/export [name.md]` | Export current session to Markdown |
+| `/doctor` | Check Node, Git, clipboard, keys, MCP & Ollama |
+| `/lang uz\|en` | Switch language between Uzbek and English |
+| `/sessions` / `/save` / `/new` | Manage auto-saved conversations |
+| `/mcp [reload]` | Inspect or reconnect MCP servers |
+| `/git` / `/diff` / `/serve` | Git status, diff viewer, and Termux live preview |
 
-## Publish to npm (for maintainer)
+## Shortcuts
 
-```bash
-npm login
-npm publish --access public
-```
+| Key | Action |
+| --- | --- |
+| `/` or `Ctrl+P` | Live command palette |
+| `@` | Attach project file with fuzzy search |
+| `Shift+Tab` | Toggle `Build` / `Plan` / `Ask` mode |
+| `Ctrl+R` | Search prompt history |
+| `Ctrl+T` | Expand / collapse thought blocks |
+| `Ctrl+L` | Clear chat (auto-saves current session) |
+| `Esc×2` | Abort active streaming request |
 
 ## License
 
-MIT License — Built by **REVILEND Studios**
+MIT — [REVILEND Studios](https://revilend.uz)
+
+## What's New in v0.14.0
+
+- **`RECODE.md` Project Memory** — Automatically loaded into the system prompt alongside `AGENTS.md`.
+- **`/resume [name]`** — Instantly reopen your latest (or matching) saved session.
+- **`/run <cmd>`** & **`/run fix <cmd>`** — Run a command inside Termux and optionally send errors straight to AI to fix.
+- **`/commit`** & **`/commit apply`** — Generate a Conventional Commit message from `git diff` and commit in one step.
