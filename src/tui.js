@@ -82,13 +82,18 @@ export function formatCost(usd) {
 
 
 function styleInlineMd(line, theme) {
+  const AMBER = "\x1b[38;2;245;158;11m";
   let out = String(line || "").replace(/<br\s*\/?>/gi, " ");
-  // Inline `code`
-  out = out.replace(/`([^`]+)`/g, (_, c) => `${theme.surface}${theme.primarySoft} ${c} ${RST}${theme.text}`);
-  // **bold**
-  out = out.replace(/\*\*([^*]+)\*\*/g, (_, b) => `${BOLD}${theme.text}${b}${RST}${theme.text}`);
+  // Inline `code` — crisp OpenCode-style accent text without boxy gray background
+  out = out.replace(/`([^`]+)`/g, (_, c) => `${theme.accent}${c}${RST}${theme.text}`);
+  // **bold** — bright colored emphasis for keys/headings like MEP:, Files, Totals
+  out = out.replace(/\*\*([^*]+)\*\*/g, (_, b) => `${BOLD}${theme.primarySoft}${b}${RST}${theme.text}`);
   // *italic* (avoid touching lone multiplication like 2*2)
-  out = out.replace(/(^|\s)\*([^\s*][^*]*?)\*(?=\s|$|[.,!?:;])/g, (_, pre, it) => `${pre}\x1b[3m${theme.text}${it}${RST}${theme.text}`);
+  out = out.replace(/(^|\s)\*([^\s*][^*]*?)\*(?=\s|$|[.,!?:;])/g, (_, pre, it) => `${pre}\x1b[3m${theme.sub}${it}${RST}${theme.text}`);
+  // Subtle status keyword coloring (only standalone uppercase tokens)
+  out = out.replace(/\b(PASS|PASSED|OK)\b/g, `${BOLD}${theme.ok}$1${RST}${theme.text}`);
+  out = out.replace(/\b(FAIL|FAILED|ERROR)\b/g, `${BOLD}${theme.err}$1${RST}${theme.text}`);
+  out = out.replace(/\b(WARN|WARNING)\b/g, `${BOLD}${AMBER}$1${RST}${theme.text}`);
   return out;
 }
 
@@ -145,7 +150,11 @@ function renderMdTable(headerRaw, bodyRaws, width, theme) {
     out.push(`  ${theme.border}│${RST}${hLine}${theme.border}│${RST}`);
     out.push(`  ${theme.border}${mid}${RST}`);
     for (const r of normRows) {
-      const rLine = r.map((c, ci) => ` ${theme.text}${(c || "").padEnd(maxW[ci])}${RST} `).join(`${theme.border}│${RST}`);
+      const rLine = r.map((c, ci) => {
+        const padded = (c || "").padEnd(maxW[ci]);
+        const col = ci === 0 ? `${BOLD}${theme.primarySoft}` : theme.text;
+        return ` ${col}${ci === 0 ? padded : styleInlineMd(padded, theme)}${RST} `;
+      }).join(`${theme.border}│${RST}`);
       out.push(`  ${theme.border}│${RST}${rLine}${theme.border}│${RST}`);
     }
     out.push(`  ${theme.border}${bot}${RST}`);
@@ -169,9 +178,9 @@ function renderMdTable(headerRaw, bodyRaws, width, theme) {
       wrapped.forEach((wl, idx) => {
         if (idx === 0 && label && wl.startsWith(label)) {
           const rest = wl.slice(label.length);
-          out.push(`  ${theme.border}│${RST} ${theme.sub}${label}${RST}${theme.text}${rest}${RST}`);
+          out.push(`  ${theme.border}│${RST} ${theme.primarySoft}${label}${RST}${theme.text}${styleInlineMd(rest, theme)}${RST}`);
         } else {
-          out.push(`  ${theme.border}│${RST} ${theme.text}${wl}${RST}`);
+          out.push(`  ${theme.border}│${RST} ${theme.text}${styleInlineMd(wl, theme)}${RST}`);
         }
       });
     }
@@ -235,7 +244,19 @@ function renderMdBlock(text, width, theme) {
       const itemText = trimmed.replace(/^[-*]\s+/, "");
       const wrapped = wrapWords(itemText, Math.max(10, width - 2));
       wrapped.forEach((wl, idx) => {
-        const lead = idx === 0 ? `${theme.primary}•${RST} ` : "  ";
+        const lead = idx === 0 ? `${theme.accent}•${RST} ` : "  ";
+        out.push(`  ${lead}${theme.text}${styleInlineMd(wl, theme)}${RST}`);
+      });
+      continue;
+    }
+    const numMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
+    if (numMatch) {
+      const marker = numMatch[1];
+      const itemText = numMatch[2];
+      const indent = " ".repeat(marker.length + 1);
+      const wrapped = wrapWords(itemText, Math.max(10, width - marker.length - 1));
+      wrapped.forEach((wl, idx) => {
+        const lead = idx === 0 ? `${BOLD}${theme.accent}${marker}${RST} ` : indent;
         out.push(`  ${lead}${theme.text}${styleInlineMd(wl, theme)}${RST}`);
       });
       continue;
@@ -1254,12 +1275,25 @@ export class FullScreenTUI {
     const rawModel = String(cfg.model || "model");
     const isFree = rawModel.endsWith(":free");
     const cleanModel = prettifyModelName(rawModel);
+    const effort = String(cfg.effort || "auto").toLowerCase();
+    const effMap = {
+      high: "\x1b[38;2;245;158;11m",
+      medium: theme.primarySoft,
+      low: theme.sub,
+      off: `${DIM}${theme.sub}`,
+      auto: theme.sub,
+    };
+    const effColor = effMap[effort] || theme.sub;
+    const showEff = effort !== "auto";
+    const effPlain = showEff ? ` · ${effort}` : "";
     const badgePlain = isFree ? "FREE" : costLabel;
     const badgeColored = isFree ? `${theme.freePill || theme.ok} FREE ${RST}` : `${theme.primary}${costLabel}${RST}`;
     const badgeVis = isFree ? 6 : badgePlain.length;
-    const modelShort = truncPlain(cleanModel, Math.max(8, contentW - badgeVis - 2));
-    const metaGap = Math.max(1, contentW - modelShort.length - badgeVis);
-    const metaLine = `${theme.text}${modelShort}${RST}${" ".repeat(metaGap)}${badgeColored}`;
+    const maxModelLen = Math.max(8, contentW - badgeVis - effPlain.length - 2);
+    const modelShort = truncPlain(cleanModel, maxModelLen);
+    const metaGap = Math.max(1, contentW - modelShort.length - effPlain.length - badgeVis);
+    const effColored = showEff ? `${theme.sub} · ${RST}${effColor}${effort}${RST}` : "";
+    const metaLine = `${theme.text}${modelShort}${RST}${effColored}${" ".repeat(metaGap)}${badgeColored}`;
 
     const botLine = ` ${bCol}╰${"─".repeat(innerW)}╯${RST}`;
 
@@ -1339,10 +1373,11 @@ export class FullScreenTUI {
         if (!body) continue;
         const msStr = msg.ms ? ` · ${msg.ms}ms` : "";
         const expanded = this.thinkExpanded || msg.live;
+        const thinkAccent = "\x1b[38;2;245;158;11m";
         if (!expanded) {
-          lines.push(`  ${theme.sub}${DIM}+ 1 thought${msStr}  (ctrl+o)${RST}`);
+          lines.push(`  ${thinkAccent}+ Thought${RST}${theme.sub}${DIM}${msStr}  (ctrl+o)${RST}`);
         } else {
-          lines.push(`  ${theme.sub}${DIM}- Thought${msStr}${msg.live ? "..." : ""}${RST}`);
+          lines.push(`  ${thinkAccent}- Thought${RST}${theme.sub}${DIM}${msStr}${msg.live ? "..." : ""}${RST}`);
           const wrapped = wrapWords(body, textW - 2);
           const cap = msg.live ? wrapped.slice(-6) : wrapped.slice(0, 10);
           for (const l of cap) {

@@ -24,7 +24,7 @@ import { repairToolName, parseAndRepairArgs, isContextOverflowError, estimateCon
 import { EXECUTE_SCHEMA, SUBAGENT_SCHEMA, buildCompactMcpCatalog, runCodeMode, runSubagent } from "../src/codemode.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.19.1";
+const VERSION = "0.19.3";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -302,7 +302,7 @@ async function runHeadlessPrompt(cfg, root, prompt, opts) {
   ];
   const spinner = startSpinner("Javob olinmoqda...", theme);
   try {
-    const headlessMaxSteps = Math.max(1, Math.min(100, Number(cfg.maxSteps) || 25));
+    const headlessMaxSteps = Math.max(1, Math.min(250, Number(process.env.RECODE_MAX_STEPS || cfg.maxSteps) || 60));
     for (let step = 0; step < headlessMaxSteps; step++) {
       const data = await callChatCompletion(cfg, messages, TOOL_SCHEMAS, { disableTools: mode === "ask" });
       const msg = data.choices?.[0]?.message || {};
@@ -1310,7 +1310,7 @@ async function startInteractiveTui(cfg, root, opts) {
       activeAbort = new AbortController();
       const signal = activeAbort.signal;
       try {
-        const maxSteps = Math.max(1, Math.min(100, Number(cfg.maxSteps) || 40));
+        const maxSteps = Math.max(1, Math.min(250, Number(process.env.RECODE_MAX_STEPS || cfg.maxSteps) || 120));
         let autoNudges = 0;
         let compactRetries = 0;
         let emptyRetries = 0;

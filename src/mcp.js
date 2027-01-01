@@ -7,6 +7,38 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 
 const CONFIG_DIR = path.join(os.homedir(), ".config", "revilend-code");
+const CLIENT_VERSION = "0.19.3";
+const DEFAULT_CONNECT_TIMEOUT_MS = Number(process.env.RECODE_MCP_CONNECT_TIMEOUT_MS) || 20000;
+const DEFAULT_TOOL_TIMEOUT_MS = Number(process.env.RECODE_MCP_TIMEOUT_MS) || 90000;
+
+function isAndroidTermux() {
+  return process.platform === "android" || Boolean(process.env.TERMUX_VERSION);
+}
+
+function checkMcpSafetyGuard(serverName, toolName, args) {
+  const srv = String(serverName || "").toLowerCase();
+  const tool = String(toolName || "").toLowerCase();
+  const isBlender = srv.includes("blender") || tool.includes("blender");
+  if (!isBlender) return null;
+
+  // Never allow factory/homefile resets over live MCP (disables the Blender MCP addon UI/session).
+  const code = String(args?.code ?? args?.script ?? "");
+  if (tool.includes("execute") && /bpy\.ops\.wm\.(read_factory_settings|read_homefile)\s*\(/.test(code)) {
+    return "BLOCKED: bpy.ops.wm.read_factory_settings / read_homefile disables the live Blender MCP addon. Clear the scene by removing objects/meshes from bpy.data instead.";
+  }
+
+  // On Android/Termux, prevent calls known to freeze or drop Blender 5.x UI/MCP.
+  const blockRender = isAndroidTermux() && process.env.RECODE_ALLOW_BLENDER_RENDER !== "1";
+  if (blockRender) {
+    if (tool === "get_viewport_screenshot") {
+      return "BLOCKED: get_viewport_screenshot is disabled on Android Termux (freezes Blender MCP). Use non-render geometry/GLB QA scripts instead (set RECODE_ALLOW_BLENDER_RENDER=1 to override).";
+    }
+    if (tool.includes("execute") && /bpy\.ops\.render\.render\s*\(/.test(code)) {
+      return "BLOCKED: bpy.ops.render.render is disabled on Android Termux (freezes Blender MCP). Use non-render QA checks instead (set RECODE_ALLOW_BLENDER_RENDER=1 to override).";
+    }
+  }
+  return null;
+}
 
 export function loadMcpConfig(root) {
   const candidates = [
@@ -28,6 +60,7 @@ export function loadMcpConfig(root) {
             args: Array.isArray(def.args) ? def.args : [],
             env: def.env && typeof def.env === "object" ? def.env : {},
             disabled: Boolean(def.disabled),
+            timeoutMs: Number(def.timeoutMs || def.timeout) > 0 ? Number(def.timeoutMs || def.timeout) : undefined,
             source: fp,
           };
         }
@@ -74,9 +107,10 @@ class StdioMcpClient {
     this.tools = [];
     this.status = "idle"; // idle | connecting | online | offline
     this.error = "";
+    this.lastStderr = "";
   }
 
-  async connect(timeoutMs = 7000) {
+  async connect(timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS) {
     this.close();
     if (this.def.disabled) {
       this.status = "offline";
@@ -92,19 +126,34 @@ class StdioMcpClient {
         env: { ...process.env, ...this.def.env },
       });
 
+      this.lastStderr = "";
       this.proc.stdout.setEncoding("utf8");
       this.proc.stdout.on("data", (chunk) => this.onData(chunk));
+      if (this.proc.stderr) {
+        this.proc.stderr.setEncoding("utf8");
+        this.proc.stderr.on("data", (chunk) => {
+          this.lastStderr = (this.lastStderr + chunk).slice(-600);
+        });
+      }
+      if (this.proc.stdin) {
+        this.proc.stdin.on("error", (err) => {
+          this.status = "offline";
+          this.error = err.message || "stdin error";
+          this.rejectAll(err);
+        });
+      }
       this.proc.on("error", (err) => {
         this.status = "offline";
         this.error = err.message;
         this.rejectAll(err);
       });
       this.proc.on("exit", (code) => {
+        const tail = this.lastStderr.trim().replace(/\s+/g, " ").slice(-180);
         if (this.status !== "offline") {
           this.status = "offline";
-          this.error = `exit ${code ?? "?"}`;
+          this.error = `exit ${code ?? "?"}${tail ? ` — ${tail}` : ""}`;
         }
-        this.rejectAll(new Error(`MCP exited (${code ?? "?"})`));
+        this.rejectAll(new Error(`MCP exited (${code ?? "?"})${tail ? `: ${tail}` : ""}`));
       });
 
       await this.request(
@@ -112,7 +161,7 @@ class StdioMcpClient {
         {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "revilend-code", version: "0.7.0" },
+          clientInfo: { name: "revilend-code", version: CLIENT_VERSION },
         },
         timeoutMs
       );
@@ -159,18 +208,29 @@ class StdioMcpClient {
         reject(new Error(`MCP timeout (${method})`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-      this.proc.stdin.write(payload);
+      try {
+        const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+        this.proc.stdin.write(payload);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        this.status = "offline";
+        this.error = err.message || String(err);
+        reject(err);
+      }
     });
   }
 
   notify(method, params) {
     if (!this.proc || !this.proc.stdin.writable) return;
-    this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    try {
+      this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    } catch {}
   }
 
-  async callTool(toolName, args) {
-    const res = await this.request("tools/call", { name: toolName, arguments: args || {} }, 30000);
+  async callTool(toolName, args, timeoutMs = DEFAULT_TOOL_TIMEOUT_MS) {
+    const effectiveTimeout = Number(this.def.timeoutMs) > 0 ? Number(this.def.timeoutMs) : timeoutMs;
+    const res = await this.request("tools/call", { name: toolName, arguments: args || {} }, effectiveTimeout);
     if (Array.isArray(res?.content)) {
       return res.content
         .map((c) => (c.type === "text" ? c.text : `[${c.type}]`))
@@ -315,8 +375,31 @@ export class McpManager {
     return this.toolMap.has(name);
   }
 
+  _registerTools(def, client) {
+    const safeSrv = def.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    for (const [k, v] of this.toolMap.entries()) {
+      if (v.server === def.name) this.toolMap.delete(k);
+    }
+    for (const t of client.tools) {
+      const safeTool = String(t.name).replace(/[^a-zA-Z0-9_-]/g, "_");
+      this.toolMap.set(`mcp__${safeSrv}__${safeTool}`, { client, name: t.name, server: def.name, schema: t });
+    }
+  }
+
+  async reconnectServer(serverName) {
+    const client = this.clients.get(serverName);
+    if (!client) return false;
+    await client.connect();
+    if (client.status === "online") {
+      saveMcpToolCache(client.def, client.tools);
+      this._registerTools(client.def, client);
+      return true;
+    }
+    return false;
+  }
+
   async callTool(name, rawArgs) {
-    const info = this.toolMap.get(name);
+    let info = this.toolMap.get(name);
     if (!info) return `ERROR: MCP tool not found: ${name}`;
     let parsed = {};
     try {
@@ -324,9 +407,31 @@ export class McpManager {
     } catch (e) {
       return `ERROR: Malformed JSON arguments for ${name}: ${e.message}. Retry with valid JSON.`;
     }
+
+    const guardMsg = checkMcpSafetyGuard(info.server, info.name, parsed);
+    if (guardMsg) return guardMsg;
+
+    const shouldReconnect = (msg) => /offline|closed|exited|epipe|broken pipe|not connected/i.test(String(msg || ""));
+
+    if (info.client.status !== "online") {
+      const ok = await this.reconnectServer(info.server);
+      if (ok) info = this.toolMap.get(name) || info;
+    }
+
     try {
       return await info.client.callTool(info.name, parsed);
     } catch (e) {
+      if (shouldReconnect(e?.message)) {
+        const ok = await this.reconnectServer(info.server);
+        if (ok) {
+          info = this.toolMap.get(name) || info;
+          try {
+            return await info.client.callTool(info.name, parsed);
+          } catch (e2) {
+            return `ERROR: MCP ${info.server}.${info.name} failed after reconnect: ${e2.message}`;
+          }
+        }
+      }
       return `ERROR: MCP ${info.server}.${info.name} failed: ${e.message}`;
     }
   }
