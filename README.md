@@ -1,5 +1,7 @@
 # revilend-code (`rc`)
 
+[./demo.gif]
+
 Zero-dependency, OpenCode-style full-screen TUI AI coding agent built for **Android Termux** and desktop terminals.
 
 [![npm version](https://img.shields.io/npm/v/revilend-code.svg)](https://www.npmjs.com/package/revilend-code)
