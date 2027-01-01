@@ -18,7 +18,7 @@ Run inside any project folder:
 rc
 ```
 
-## Key Features (`v0.14.0`)
+## Key Features (`v0.15.0`)
 
 - **OpenCode-style Full-Screen TUI:** Flicker-free alternate screen tuned for narrow **40-col Termux** portrait screens and wide desktop terminals.
 - **7 TrueColor Themes (`/themes`):** Live preview with **`midnight`** (OLED obsidian & electric sky), `amber`, `cyber`, `matrix`, `crimson`, `nord`, and `mono`.
@@ -77,9 +77,25 @@ rc
 
 MIT — [REVILEND Studios](https://revilend.uz)
 
-## What's New in v0.14.0
+## What's New in v0.15.0
 
 - **`RECODE.md` Project Memory** — Automatically loaded into the system prompt alongside `AGENTS.md`.
 - **`/resume [name]`** — Instantly reopen your latest (or matching) saved session.
 - **`/run <cmd>`** & **`/run fix <cmd>`** — Run a command inside Termux and optionally send errors straight to AI to fix.
 - **`/commit`** & **`/commit apply`** — Generate a Conventional Commit message from `git diff` and commit in one step.
+
+## What's New in v0.15.0
+
+- **`/image <path> [prompt]`** — Attach local PNG/JPG/WebP/GIF images (base64) for Gemini & OpenRouter vision models.
+- **`/voice`** — Dictate prompts via `termux-speech-to-text` (requires `termux-api`).
+- **`/fetch <url>`** — Fetch web docs/pages as clean plain text into chat context.
+- **`/todo [add|done|del|clear]`** — Persistent project checklist (`.revilend/todo.json`).
+- **`/alias [name <prompt>|del <name>]`** — Save reusable custom slash shortcuts.
+- **`/tree [depth] [send]`** — Compact project tree viewer and context attacher.
+- **`/grep <text>`** — Fast recursive project text search.
+- **`/snapshot [name|list|restore <name>]`** — Lightweight backups for non-git folders.
+- **`/sys [role|reset]`** — Custom per-session system prompt role.
+- **`/pin <file>`** / **`/unpin <file|all>`** — Pin up to 4 files into persistent context.
+- **`/budget <usd|off>`** — Session cost alert threshold.
+- **`/branch [title]`** — Fork current chat into a separate session.
+- **`/explain <file> [start-end]`** — Focused explanation of a file or line range.

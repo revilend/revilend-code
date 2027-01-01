@@ -7,6 +7,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 
 import { getTheme, THEMES, BOLD, DIM } from "../src/themes.js";
+import { buildTree, grepProject, fetchUrlText, loadImageDataUrl, loadTodos, saveTodos, createSnapshot, listSnapshots, restoreSnapshot, readFileSlice } from "../src/extras.js";
 import { PROVIDERS, resolveApiKey, maskApiKey, guessContextLength, prettifyModelName, probeOllama, callChatCompletion, streamChatCompletion } from "../src/providers.js";
 import {
   card,
@@ -21,7 +22,7 @@ import { copyToClipboard, executeTool, generateAgentsMd, getGitBranch, isAllowed
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.14.0";
+const VERSION = "0.15.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -139,6 +140,9 @@ function parseArgs(argv) {
   return opts;
 }
 
+let customSysRole = "";
+const pinnedFiles = new Set();
+
 function buildSystemPrompt(root, mode, lang = "uz") {
   const modeText =
     mode === "plan"
@@ -156,6 +160,17 @@ function buildSystemPrompt(root, mode, lang = "uz") {
     if (fs.existsSync(fp)) {
       parts.push(`\n${rel}:\n${fs.readFileSync(fp, "utf8").slice(0, 3500)}`);
     }
+  }
+  if (customSysRole) {
+    parts.push(`\nCustom Session Role:\n${customSysRole}`);
+  }
+  for (const rel of pinnedFiles) {
+    try {
+      const fp = path.resolve(root, rel);
+      if (fs.existsSync(fp)) {
+        parts.push(`\n[PINNED FILE: ${rel}]\n${fs.readFileSync(fp, "utf8").slice(0, 3000)}`);
+      }
+    } catch {}
   }
   return parts.join("\n");
 }
@@ -707,6 +722,310 @@ async function startInteractiveTui(cfg, root, opts) {
         tui.flash(`Siqildi: ${formatTokens(beforeTok)} → ${formatTokens(afterTok)}`);
         return;
       }
+      if (cmd === "/image") {
+        const parts = arg.trim().split(/\s+/);
+        const imgPath = parts.shift() || "";
+        const promptText = parts.join(" ").trim() || (cfg.lang === "en" ? "Describe this image and help with any code or error visible." : "Ushbu rasmni tahlil qilib, ko'rinib turgan kod yoki xato bo'yicha yordam bering.");
+        if (!imgPath) {
+          tui.addMessage({ role: "system", text: cfg.lang === "en" ? "Usage: /image <path> [prompt]" : "Ishlatish: /image <rasm_yo'li> [savol]" });
+          return;
+        }
+        let img;
+        try {
+          img = loadImageDataUrl(imgPath);
+        } catch (e) {
+          tui.addMessage({ role: "tool", ok: false, text: e.message });
+          return;
+        }
+        tui.addMessage({ role: "user", text: `[image: ${img.name}] ${promptText}` });
+        tui.startBusy(cfg.lang === "en" ? "Analyzing image..." : "Rasm tahlil qilinmoqda...");
+        try {
+          const resp = await callChatCompletion(
+            cfg,
+            [
+              { role: "system", content: buildSystemPrompt(activeRoot, "ask", cfg.lang) },
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: promptText },
+                  { type: "image_url", image_url: { url: img.dataUrl } },
+                ],
+              },
+            ],
+            [],
+            {}
+          );
+          tui.stopBusy();
+          apiMessages.push({ role: "user", content: `[image: ${img.name}] ${promptText}` });
+          apiMessages.push({ role: "assistant", content: resp.content || "" });
+          tui.addMessage({ role: "assistant", text: resp.content || "(empty response)" });
+        } catch (e) {
+          tui.stopBusy();
+          tui.addMessage({ role: "tool", ok: false, text: `Vision xato (model rasmni qo'llamasa Gemini/OpenRouter vision model tanlang): ${e.message}` });
+        }
+        return;
+      }
+      if (cmd === "/voice") {
+        let spoken = "";
+        try {
+          spoken = execSync("termux-speech-to-text", { encoding: "utf8", timeout: 25000 }).trim();
+        } catch (e) {
+          tui.addMessage({ role: "tool", ok: false, text: "termux-speech-to-text ishlamadi (pkg install termux-api va Termux:API ilovasini tekshiring)." });
+          return;
+        }
+        if (!spoken) {
+          tui.addMessage({ role: "system", text: cfg.lang === "en" ? "No speech detected." : "Ovoz aniqlanmadi." });
+          return;
+        }
+        tui.flash(`Voice: ${spoken.slice(0, 32)}`);
+        if (submitPromptRef) await submitPromptRef(spoken, tui.mode.id);
+        return;
+      }
+      if (cmd === "/fetch") {
+        if (!arg.trim()) {
+          tui.addMessage({ role: "system", text: "Usage: /fetch <https://...>" });
+          return;
+        }
+        tui.startBusy(cfg.lang === "en" ? "Fetching URL..." : "Sahifa yuklanmoqda...");
+        try {
+          const data = await fetchUrlText(arg.trim());
+          tui.stopBusy();
+          apiMessages.push({
+            role: "user",
+            content: `[FETCHED URL: ${data.url}]\n${data.text}`,
+          });
+          tui.addMessage({ role: "tool", ok: true, text: `Fetched ${data.url} (${data.text.length} chars)` });
+          tui.flash("URL added to context");
+        } catch (e) {
+          tui.stopBusy();
+          tui.addMessage({ role: "tool", ok: false, text: `Fetch xato: ${e.message}` });
+        }
+        return;
+      }
+      if (cmd === "/todo") {
+        const items = loadTodos(activeRoot);
+        const [sub, ...tRest] = arg.trim().split(/\s+/);
+        const body = tRest.join(" ").trim();
+        if (sub === "add" && body) {
+          items.push({ text: body, done: false });
+          saveTodos(activeRoot, items);
+          tui.flash("Todo added");
+        } else if (sub === "done") {
+          const idx = Number(body) - 1;
+          if (items[idx]) { items[idx].done = !items[idx].done; saveTodos(activeRoot, items); }
+        } else if (sub === "del") {
+          const idx = Number(body) - 1;
+          if (items[idx]) { items.splice(idx, 1); saveTodos(activeRoot, items); }
+        } else if (sub === "clear") {
+          saveTodos(activeRoot, []);
+          tui.flash("Todo cleared");
+          return;
+        }
+        const cur = loadTodos(activeRoot);
+        const text = cur.length
+          ? cur.map((t, i) => `${i + 1}. [${t.done ? "x" : " "}] ${t.text}`).join("\n")
+          : (cfg.lang === "en" ? "No todos. Add with: /todo add <task>" : "Ro'yxat bo'sh. Qo'shish: /todo add <vazifa>");
+        tui.addMessage({ role: "assistant", text: `### Todo\n\n${text}` });
+        return;
+      }
+      if (cmd === "/alias") {
+        if (!cfg.aliases || typeof cfg.aliases !== "object") cfg.aliases = {};
+        const [sub, ...aRest] = arg.trim().split(/\s+/);
+        const restStr = aRest.join(" ").trim();
+        if (!sub) {
+          const entries = Object.entries(cfg.aliases);
+          const list = entries.length
+            ? entries.map(([k, v]) => `- \`/${k}\` → ${String(v).slice(0, 60)}`).join("\n")
+            : (cfg.lang === "en" ? "No aliases. Use: /alias <name> <prompt>" : "Alias yo'q. Qo'shish: /alias <nom> <prompt>");
+          tui.addMessage({ role: "assistant", text: `### Aliases\n\n${list}` });
+          return;
+        }
+        if (sub === "del" && restStr) {
+          delete cfg.aliases[restStr.replace(/^\//, "")];
+          saveConfig(cfg);
+          tui.flash(`Alias removed: ${restStr}`);
+          return;
+        }
+        const name = sub.replace(/^\//, "").toLowerCase();
+        if (restStr) {
+          cfg.aliases[name] = restStr;
+          saveConfig(cfg);
+          tui.flash(`Alias saved: /${name}`);
+          return;
+        }
+        if (cfg.aliases[name]) {
+          if (submitPromptRef) await submitPromptRef(cfg.aliases[name], tui.mode.id);
+          return;
+        }
+        tui.addMessage({ role: "system", text: `Alias not found: /${name}` });
+        return;
+      }
+      if (cmd === "/tree") {
+        const sendFlag = /\bsend\b/i.test(arg);
+        const depthMatch = arg.match(/\b([1-5])\b/);
+        const depth = depthMatch ? Number(depthMatch[1]) : 3;
+        const tree = buildTree(activeRoot, depth);
+        tui.addMessage({ role: "code", title: `tree (depth ${depth})`, text: tree });
+        if (sendFlag) {
+          apiMessages.push({ role: "user", content: `[PROJECT TREE]\n${tree}` });
+          tui.flash("Tree attached to context");
+        }
+        return;
+      }
+      if (cmd === "/grep") {
+        if (!arg.trim()) {
+          tui.addMessage({ role: "system", text: "Usage: /grep <text>" });
+          return;
+        }
+        const hits = grepProject(activeRoot, arg.trim());
+        const text = hits.length
+          ? hits.map((h) => `${h.file}:${h.line}: ${h.text}`).join("\n")
+          : `No matches for "${arg.trim()}"`;
+        tui.addMessage({ role: "code", title: `grep: ${arg.trim()} (${hits.length})`, text });
+        return;
+      }
+      if (cmd === "/snapshot") {
+        const [sub, ...sRest] = arg.trim().split(/\s+/);
+        const name = sRest.join(" ").trim();
+        if (sub === "list") {
+          const list = listSnapshots(activeRoot);
+          const text = list.length
+            ? list.map((s) => `- \`${s.name}\` (${s.count} files, ${s.createdAt.slice(0, 16)})`).join("\n")
+            : "No snapshots yet.";
+          tui.addMessage({ role: "assistant", text: `### Snapshots\n\n${text}` });
+          return;
+        }
+        if (sub === "restore" && name) {
+          try {
+            const res = restoreSnapshot(activeRoot, name);
+            tui.addMessage({ role: "tool", ok: true, text: `Restored ${res.restored} files from snapshot "${res.name}"` });
+            tui.flash(`Snapshot restored: ${res.name}`);
+          } catch (e) {
+            tui.addMessage({ role: "tool", ok: false, text: e.message });
+          }
+          return;
+        }
+        const snap = createSnapshot(activeRoot, arg.trim());
+        tui.addMessage({ role: "tool", ok: true, text: `Snapshot saved: ${snap.name} (${snap.count} files)` });
+        tui.flash(`Snapshot: ${snap.name}`);
+        return;
+      }
+      if (cmd === "/sys") {
+        if (!arg.trim()) {
+          tui.addMessage({ role: "system", text: customSysRole ? `Custom role: ${customSysRole}` : "Custom role: (none) — /sys <role> or /sys reset" });
+          return;
+        }
+        if (arg.trim().toLowerCase() === "reset") {
+          customSysRole = "";
+          apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) };
+          tui.flash("Custom role cleared");
+          return;
+        }
+        customSysRole = arg.trim();
+        apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) };
+        tui.flash("Custom role updated");
+        return;
+      }
+      if (cmd === "/pin") {
+        const rel = arg.trim();
+        if (!rel) {
+          tui.addMessage({ role: "system", text: pinnedFiles.size ? `Pinned: ${[...pinnedFiles].join(", ")}` : "No pinned files. Use: /pin <file>" });
+          return;
+        }
+        const abs = safeResolve(activeRoot, rel);
+        if (!fs.existsSync(abs)) {
+          tui.addMessage({ role: "tool", ok: false, text: `File not found: ${rel}` });
+          return;
+        }
+        if (pinnedFiles.size >= 4 && !pinnedFiles.has(rel)) {
+          tui.addMessage({ role: "system", text: "Max 4 pinned files. Unpin one with /unpin <file>." });
+          return;
+        }
+        pinnedFiles.add(rel);
+        apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) };
+        tui.flash(`Pinned: ${rel}`);
+        return;
+      }
+      if (cmd === "/unpin") {
+        const rel = arg.trim();
+        if (rel === "all") {
+          pinnedFiles.clear();
+          apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) };
+          tui.flash("Unpinned all files");
+          return;
+        }
+        if (pinnedFiles.delete(rel)) {
+          apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, tui.mode.id, cfg.lang) };
+          tui.flash(`Unpinned: ${rel}`);
+        } else {
+          tui.addMessage({ role: "system", text: `Not pinned: ${rel}` });
+        }
+        return;
+      }
+      if (cmd === "/budget") {
+        const v = arg.trim().toLowerCase();
+        if (!v) {
+          const lim = cfg.budgetUsd ? `$${Number(cfg.budgetUsd).toFixed(2)}` : "off";
+          tui.addMessage({ role: "system", text: `Budget: ${lim} (used: $${(sessionUsage.costUsd || 0).toFixed(4)})` });
+          return;
+        }
+        if (v === "off" || v === "0") {
+          delete cfg.budgetUsd;
+          saveConfig(cfg);
+          tui.flash("Budget limit off");
+          return;
+        }
+        const n = Number(v);
+        if (!Number.isFinite(n) || n < 0) {
+          tui.addMessage({ role: "system", text: "Usage: /budget <usd> | /budget off" });
+          return;
+        }
+        cfg.budgetUsd = n;
+        saveConfig(cfg);
+        tui.flash(`Budget limit: $${n.toFixed(2)}`);
+        return;
+      }
+      if (cmd === "/branch") {
+        autoSave();
+        const newId = `s_${Date.now()}`;
+        const label = arg.trim() || `${currentSessionTitle || "Chat"} (branch)`;
+        currentSessionId = newId;
+        currentSessionTitle = label;
+        autoSave();
+        tui.flash(`Branched → ${label}`);
+        tui.addMessage({ role: "tool", ok: true, text: `New branch session: ${label}` });
+        return;
+      }
+      if (cmd === "/explain") {
+        const [rel, range] = arg.trim().split(/\s+/);
+        if (!rel) {
+          tui.addMessage({ role: "system", text: "Usage: /explain <file> [start-end]" });
+          return;
+        }
+        try {
+          const abs = safeResolve(activeRoot, rel);
+          const slice = readFileSlice(abs, range || "");
+          tui.startBusy(cfg.lang === "en" ? `Explaining ${rel}...` : `${rel} tushuntirilmoqda...`);
+          const resp = await callChatCompletion(
+            cfg,
+            [
+              { role: "system", content: buildSystemPrompt(activeRoot, "ask", cfg.lang) },
+              {
+                role: "user",
+                content: `Explain this code (${rel} lines ${slice.start}-${slice.end} of ${slice.total}) concisely:\n\n${slice.text}`,
+              },
+            ],
+            [],
+            {}
+          );
+          tui.stopBusy();
+          tui.addMessage({ role: "assistant", text: resp.content || "(empty)" });
+        } catch (e) {
+          tui.stopBusy();
+          tui.addMessage({ role: "tool", ok: false, text: `Explain xato: ${e.message}` });
+        }
+        return;
+      }
       if (cmd === "/resume") {
         const list = listSessions().filter((s) => s.id !== currentSessionId);
         if (!list.length) {
@@ -906,6 +1225,12 @@ async function startInteractiveTui(cfg, root, opts) {
         } finally {
           tui.stopBusy();
         }
+        return;
+      }
+      const aliasName = cmd.replace(/^\//, "").toLowerCase();
+      if (cfg.aliases && cfg.aliases[aliasName]) {
+        const expanded = arg ? `${cfg.aliases[aliasName]}\n${arg}` : cfg.aliases[aliasName];
+        if (submitPromptRef) await submitPromptRef(expanded, tui.mode.id);
         return;
       }
       tui.addMessage({ role: "system", text: cfg.lang === "en" ? `Unknown command: ${cmd}. Type / to browse.` : `Noma'lum buyruq: ${cmd}. / yozib ro'yxatni ko'ring.` });
@@ -1112,6 +1437,9 @@ async function startInteractiveTui(cfg, root, opts) {
         }
       } finally {
         autoSave();
+        if (cfg.budgetUsd && (sessionUsage.costUsd || 0) >= Number(cfg.budgetUsd)) {
+          tui.flash(`Budget reached: $${Number(sessionUsage.costUsd).toFixed(3)} / $${Number(cfg.budgetUsd).toFixed(2)}`);
+        }
         activeAbort = null;
         tui.stopBusy();
       }
