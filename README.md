@@ -79,7 +79,7 @@ rc
 
 MIT — [REVILEND Studios](https://revilend.uz)
 
-## What's New in v0.15.0
+## What's New in v0.14.0
 
 - **`RECODE.md` Project Memory** — Automatically loaded into the system prompt alongside `AGENTS.md`.
 - **`/resume [name]`** — Instantly reopen your latest (or matching) saved session.
