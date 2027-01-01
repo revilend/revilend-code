@@ -432,7 +432,14 @@ export function startLiveServer(root, port, theme) {
       const url = `http://127.0.0.1:${port}`;
       card("live preview", [paint(url, BOLD + theme.accent), paint("To'xtatish: Ctrl+C", theme.sub)], theme, theme.ok);
       try {
-        spawn("termux-open-url", [url], { stdio: "ignore", detached: true }).unref();
+        if (process.platform === "darwin") {
+          spawn("open", [url], { stdio: "ignore", detached: true }).unref();
+        } else if (process.platform === "win32") {
+          spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", detached: true }).unref();
+        } else {
+          const cmd = hasBin("termux-open-url") ? "termux-open-url" : "xdg-open";
+          spawn(cmd, [url], { stdio: "ignore", detached: true }).unref();
+        }
       } catch {}
     });
     server.on("error", (err) => {

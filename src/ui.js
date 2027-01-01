@@ -209,5 +209,17 @@ export function formatDiffLines(oldStr, newStr, theme, maxLines = 40) {
 }
 
 export function notifyDone(title, body) {
-  execFile("termux-notification", ["--title", title, "--content", body.slice(0, 80)], () => {});
+  const safeBody = String(body || "").slice(0, 80);
+  try {
+    if (process.platform === "darwin") {
+      const esc = (s) => String(s).replace(/["\\]/g, " ");
+      execFile("osascript", ["-e", `display notification "${esc(safeBody)}" with title "${esc(title)}"`], () => {});
+    } else if (process.platform !== "win32") {
+      if (process.env.TERMUX_VERSION) {
+        execFile("termux-notification", ["--title", title, "--content", safeBody], () => {});
+      } else {
+        execFile("notify-send", [title, safeBody], () => {});
+      }
+    }
+  } catch {}
 }

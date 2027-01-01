@@ -24,7 +24,7 @@ import { repairToolName, parseAndRepairArgs, isContextOverflowError, estimateCon
 import { EXECUTE_SCHEMA, SUBAGENT_SCHEMA, buildCompactMcpCatalog, runCodeMode, runSubagent } from "../src/codemode.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.18.0";
+const VERSION = "0.18.1";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
