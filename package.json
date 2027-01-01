@@ -1,6 +1,6 @@
 {
   "name": "revilend-code",
-  "version": "0.15.5",
+  "version": "0.17.0",
   "description": "Zero-dependency OpenCode-style full-screen TUI AI coding agent built for Android Termux and narrow terminals. Live / command palette, searchable /models, 7 live themes, masked API key setup, and multi-provider support.",
   "type": "module",
   "bin": {
@@ -19,7 +19,7 @@
   "scripts": {
     "start": "node ./bin/rc.js",
     "demo": "node ./bin/rc.js --demo-ui",
-    "check": "node --check bin/rc.js && node --check src/themes.js && node --check src/providers.js && node --check src/ui.js && node --check src/tui.js && node --check src/tools.js && node --check src/mcp.js && node --check src/extras.js"
+    "check": "node --check bin/rc.js && node --check src/themes.js && node --check src/providers.js && node --check src/ui.js && node --check src/tui.js && node --check src/tools.js && node --check src/mcp.js && node --check src/extras.js && node --check src/repair.js"
   },
   "keywords": [
     "ai",

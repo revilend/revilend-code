@@ -138,17 +138,46 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+const CERT_FAIL_RE = /(?:ERR_CERT_|ERR_TLS_CERT_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT|HOSTNAME_MISMATCH|UNKNOWN_CA|certificate verify failed)/i;
+const UNREACHABLE_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "ECONNRESET"]);
+
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return 0;
+  const num = Number(headerVal);
+  if (Number.isFinite(num) && num > 0) return Math.min(num * 1000, 15000);
+  const dt = Date.parse(headerVal);
+  if (Number.isFinite(dt)) return Math.max(0, Math.min(dt - Date.now(), 15000));
+  return 0;
+}
+
 async function fetchWithRetry(url, init, options = {}, onRetry = null) {
-  const maxRetries = options.maxRetries ?? 2;
+  const maxRetries = options.maxRetries ?? 3;
+  let timeouts = 0;
   let lastRes = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const res = await fetch(url, init);
+    let res;
+    try {
+      res = await fetch(url, init);
+    } catch (err) {
+      const code = String(err?.cause?.code || err?.code || "");
+      const msg = String(err?.message || "");
+      if (options.signal?.aborted || err?.name === "AbortError") throw err;
+      if (CERT_FAIL_RE.test(`${code} ${msg}`)) throw err;
+      const isTimeout = err?.name === "TimeoutError" || /timeout/i.test(msg);
+      if (isTimeout) timeouts += 1;
+      const retryableNet = UNREACHABLE_CODES.has(code) || (isTimeout && timeouts <= 3);
+      if (!retryableNet || attempt === maxRetries) throw err;
+      const delayMs = Math.min(2000 * Math.pow(2, attempt), 10000);
+      if (onRetry) onRetry(attempt + 1, maxRetries, code || "NET", delayMs);
+      await sleepAbortable(delayMs, options.signal);
+      continue;
+    }
     lastRes = res;
     if (res.ok || !RETRYABLE_STATUS.has(res.status) || attempt === maxRetries) {
       return res;
     }
-    const retryAfter = Number(res.headers.get("retry-after") || 0);
-    const delayMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : (attempt === 0 ? 1200 : 2500);
+    const raMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    const delayMs = raMs > 0 ? raMs : Math.min(1200 * Math.pow(2, attempt), 8000);
     try { await res.text(); } catch {}
     if (onRetry) onRetry(attempt + 1, maxRetries, res.status, delayMs);
     await sleepAbortable(delayMs, options.signal);
@@ -287,7 +316,7 @@ export async function fetchModels(cfg) {
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.15.4" };
+    const headers = { "User-Agent": "revilend-code/0.17.0" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -348,7 +377,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.15.4",
+    "User-Agent": "revilend-code/0.17.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -402,7 +431,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   const headers = {
     "Content-Type": "application/json",
     "Accept": "text/event-stream",
-    "User-Agent": "revilend-code/0.15.4",
+    "User-Agent": "revilend-code/0.17.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -419,6 +448,10 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   if (tools && tools.length && !options.disableTools) {
     payload.tools = tools;
     payload.tool_choice = "auto";
+  }
+  const effort = String(cfg.effort || "").toLowerCase();
+  if (baseUrl.includes("openrouter.ai") && effort && effort !== "auto") {
+    payload.reasoning = effort === "off" ? { enabled: false } : { effort };
   }
 
   const reqStartAt = Date.now();
@@ -450,7 +483,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
     const c = m.content || "";
     if (r && callbacks.onReasoning) callbacks.onReasoning(r);
     if (c && callbacks.onContent) callbacks.onContent(c);
-    return { content: c, reasoning: r, tool_calls: m.tool_calls || [], usage: json.usage || null };
+    return { content: c, reasoning: r, tool_calls: m.tool_calls || [], usage: json.usage || null, finishReason: json.choices?.[0]?.finish_reason || null };
   }
 
   const reader = res.body.getReader();
@@ -459,6 +492,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   let content = "";
   let reasoning = "";
   let usage = null;
+  let finishReason = null;
   let inThinkTag = false;
   let firstTokenAt = 0;
   const markFirst = () => { if (!firstTokenAt) firstTokenAt = Date.now(); };
@@ -518,7 +552,9 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
         continue;
       }
       if (chunk.usage) usage = chunk.usage;
-      const delta = chunk.choices?.[0]?.delta;
+      const ch0 = chunk.choices?.[0];
+      if (ch0?.finish_reason) finishReason = ch0.finish_reason;
+      const delta = ch0?.delta;
       if (!delta) continue;
       const rChunk = delta.reasoning_content || delta.reasoning || "";
       if (rChunk) {
@@ -552,6 +588,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
     usage,
     ttftMs,
     decodeMs,
+    finishReason,
   };
 }
 

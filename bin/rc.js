@@ -20,9 +20,10 @@ import {
 } from "../src/ui.js";
 import { copyToClipboard, executeTool, generateAgentsMd, getGitBranch, isAllowedPlanFile, listProjectFiles, safeResolve, startLiveServer, TOOL_SCHEMAS } from "../src/tools.js";
 import { McpManager } from "../src/mcp.js";
+import { repairToolName, parseAndRepairArgs, isContextOverflowError, estimateContextBreakdown, pruneOldToolOutputs, compactMessagesSafe } from "../src/repair.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.15.5";
+const VERSION = "0.17.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -300,7 +301,8 @@ async function runHeadlessPrompt(cfg, root, prompt, opts) {
   ];
   const spinner = startSpinner("Javob olinmoqda...", theme);
   try {
-    for (let step = 0; step < 6; step++) {
+    const headlessMaxSteps = Math.max(1, Math.min(100, Number(cfg.maxSteps) || 25));
+    for (let step = 0; step < headlessMaxSteps; step++) {
       const data = await callChatCompletion(cfg, messages, TOOL_SCHEMAS, { disableTools: mode === "ask" });
       const msg = data.choices?.[0]?.message || {};
       const calls = msg.tool_calls || [];
@@ -675,6 +677,23 @@ async function startInteractiveTui(cfg, root, opts) {
         const res = copyToClipboard(target);
         if (res.ok) tui.flash(`Nusxalandi (${res.method})`);
         else tui.addMessage({ role: "system", text: "Clipboard topilmadi (termux-api o'rnating)." });
+        return;
+      }
+      if (cmd === "/context") {
+        const mcpTools = mcp.getToolSchemas();
+        const bd = estimateContextBreakdown(apiMessages, TOOL_SCHEMAS, mcpTools);
+        const lines = [
+          `System:      ${formatTokens(bd.system)} tok`,
+          `Built-in:    ${formatTokens(bd.tools)} tok (${TOOL_SCHEMAS.length} tools)`,
+          `MCP schemas: ${formatTokens(bd.mcp)} tok (${mcpTools.length} tools)`,
+          `User:        ${formatTokens(bd.user)} tok`,
+          `Assistant:   ${formatTokens(bd.assistant)} tok`,
+          `Tool output: ${formatTokens(bd.tool_output)} tok`,
+          `Images:      ${formatTokens(bd.images)} tok`,
+          `Total est:   ${formatTokens(bd.total)} tok`,
+        ];
+        tui.addMessage({ role: "system", text: lines.join("\n") });
+        tui.flash(`Kontekst: ~${formatTokens(bd.total)} tok`);
         return;
       }
       if (cmd === "/compact") {
@@ -1257,8 +1276,15 @@ async function startInteractiveTui(cfg, root, opts) {
       activeAbort = new AbortController();
       const signal = activeAbort.signal;
       try {
-        for (let step = 0; step < 8; step++) {
+        const maxSteps = Math.max(1, Math.min(100, Number(cfg.maxSteps) || 40));
+        let autoNudges = 0;
+        let compactRetries = 0;
+        let emptyRetries = 0;
+        let prevStepHadTools = false;
+        let hitStepLimit = false;
+        for (let step = 0; step < maxSteps; step++) {
           if (signal.aborted) break;
+          if (apiMessages.length > 14) pruneOldToolOutputs(apiMessages, 6, 360);
           const allTools = [...TOOL_SCHEMAS, ASK_QUESTION_SCHEMA, ...mcp.getToolSchemas()];
           const stepStartAt = Date.now();
           let thinkStartAt = 0;
@@ -1269,7 +1295,9 @@ async function startInteractiveTui(cfg, root, opts) {
           let accText = "";
           let lastDraw = 0;
 
-          const data = await streamChatCompletion(
+          let data;
+          try {
+            data = await streamChatCompletion(
             cfg,
             apiMessages,
             allTools,
@@ -1301,6 +1329,18 @@ async function startInteractiveTui(cfg, root, opts) {
               },
             }
           );
+          } catch (streamErr) {
+            if (!signal.aborted && compactRetries < 2 && isContextOverflowError(streamErr.message)) {
+              compactRetries += 1;
+              pruneOldToolOutputs(apiMessages, 4, 220);
+              const res = compactMessagesSafe(apiMessages, 6);
+              if (res.compacted) apiMessages = res.messages;
+              tui.addMessage({ role: "system", text: `Kontekst to'ldi — avtomatik siqilib qayta urinilmoqda (${compactRetries}/2)...` });
+              tui.busyLabel = "Siqilmoqda va qayta urinilmoqda...";
+              continue;
+            }
+            throw streamErr;
+          }
 
           if (signal.aborted) break;
           const elapsedMs = Math.max(1, Date.now() - stepStartAt);
@@ -1338,17 +1378,53 @@ async function startInteractiveTui(cfg, root, opts) {
             content: accText || "",
             ...(calls.length ? { tool_calls: calls } : {}),
           });
-          if (!calls.length) break;
+          if (!calls.length) {
+            const tailText = accText.trim().slice(-260);
+            if (!tailText && emptyRetries < 1 && step < maxSteps - 1) {
+              emptyRetries += 1;
+              apiMessages.pop();
+              apiMessages.push({ role: "user", content: "Your previous response was empty. Continue the task now." });
+              tui.busyLabel = "Bo'sh javob — qayta urinilmoqda...";
+              continue;
+            }
+            const announcedNext = /\b(now let me|next,? i(?:'ll| will)|let me (?:now )?(?:write|create|run|execute|export|check|inspect|build)|endi .*?(?:yozaman|ishga tushiraman|tekshiraman|eksport qilaman))\b/i.test(tailText);
+            if (autoNudges < 2 && data.finishReason === "length" && step < maxSteps - 1) {
+              autoNudges += 1;
+              apiMessages.push({ role: "user", content: "Continue from where you left off. Do not repeat earlier text." });
+              tui.busyLabel = `Davom ettirilmoqda (${autoNudges}/2)...`;
+              continue;
+            }
+            if (autoNudges < 2 && prevStepHadTools && (!tailText || announcedNext) && step < maxSteps - 1) {
+              autoNudges += 1;
+              apiMessages.push({ role: "user", content: "Proceed immediately with the next tool call. Do not stop after announcing it." });
+              tui.busyLabel = `Keyingi qadamga o'tilmoqda (${autoNudges}/2)...`;
+              continue;
+            }
+            break;
+          }
+          prevStepHadTools = true;
+          if (step === maxSteps - 1) hitStepLimit = true;
 
           for (const tc of calls) {
             if (signal.aborted) break;
-            const name = tc.function.name;
-            const rawArgs = tc.function.arguments || "{}";
+            const rawName = tc.function.name;
+            const hasKnownTool = (n) => n === "ask_question" || mcp.hasTool(n) || TOOL_SCHEMAS.some((s) => s.function?.name === n);
+            const resolved = repairToolName(rawName, hasKnownTool);
+            const name = resolved.name;
+            const matchedSchema = allTools.find((s) => s.function?.name === name) || null;
+            const repaired = parseAndRepairArgs(tc.function.arguments || "{}", matchedSchema);
             tui.busyLabel = `${name}...`;
-            let parsedArgs = {};
-            try {
-              parsedArgs = JSON.parse(rawArgs);
-            } catch {}
+            if (!repaired.ok) {
+              tui.addMessage({ role: "tool", ok: false, text: `${name} → JSON xatosi` });
+              apiMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                content: `ERROR: Malformed JSON arguments for ${name}: ${repaired.error}. Retry with valid JSON.`,
+              });
+              continue;
+            }
+            const parsedArgs = repaired.value;
+            const rawArgs = repaired.raw;
 
             if (name === "ask_question") {
               tui.stopBusy();
@@ -1430,6 +1506,9 @@ async function startInteractiveTui(cfg, root, opts) {
             tui.addMessage({ role: "tool", ok: !resStr.startsWith("ERROR"), text: `${name} → ${shortRes}` });
             apiMessages.push({ role: "tool", tool_call_id: tc.id, content: resStr.slice(0, 6000) });
           }
+        }
+        if (hitStepLimit) {
+          tui.addMessage({ role: "system", text: `Step limiti tugadi (${maxSteps}/${maxSteps}) — davom etish uchun "continue" deb yozing.` });
         }
         notifyDone("revilend-code", "Javob tayyor");
       } catch (e) {

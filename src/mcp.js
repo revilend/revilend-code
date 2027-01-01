@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import os from "node:os";
+import crypto from "node:crypto";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -197,6 +198,33 @@ class StdioMcpClient {
   }
 }
 
+
+const MCP_CACHE_DIR = path.join(os.homedir(), ".cache", "revilend-code", "mcp-tools");
+const MCP_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function mcpCachePath(def) {
+  const key = JSON.stringify({ name: def.name, command: def.command, args: def.args || [], url: def.url || "" });
+  const hash = crypto.createHash("sha256").update(key).digest("hex").slice(0, 24);
+  return path.join(MCP_CACHE_DIR, `${hash}.json`);
+}
+
+function saveMcpToolCache(def, tools) {
+  try {
+    fs.mkdirSync(MCP_CACHE_DIR, { recursive: true });
+    fs.writeFileSync(mcpCachePath(def), JSON.stringify({ updated: Date.now(), tools }), "utf8");
+  } catch {}
+}
+
+function loadMcpToolCache(def) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(mcpCachePath(def), "utf8"));
+    if (raw && Array.isArray(raw.tools) && Date.now() - Number(raw.updated || 0) < MCP_CACHE_TTL_MS) {
+      return raw.tools;
+    }
+  } catch {}
+  return null;
+}
+
 export class McpManager {
   constructor() {
     this.clients = new Map();
@@ -213,11 +241,15 @@ export class McpManager {
         this.clients.set(def.name, client);
         await client.connect();
         if (client.status === "online") {
+          saveMcpToolCache(def, client.tools);
           for (const t of client.tools) {
             const safeSrv = def.name.replace(/[^a-zA-Z0-9_-]/g, "_");
             const safeTool = String(t.name).replace(/[^a-zA-Z0-9_-]/g, "_");
             this.toolMap.set(`mcp__${safeSrv}__${safeTool}`, { client, name: t.name, server: def.name, schema: t });
           }
+        } else {
+          const cached = loadMcpToolCache(def);
+          if (cached && cached.length) client.cachedToolCount = cached.length;
         }
       })
     );
@@ -240,14 +272,39 @@ export class McpManager {
   }
 
   getToolSchemas() {
+    const truncateDesc = (txt, max = 180) => {
+      const clean = String(txt || "").replace(/\s+/g, " ").trim();
+      return clean.length > max ? `${clean.slice(0, max - 1).trim()}…` : clean;
+    };
+    const compactSchema = (node, depth = 0) => {
+      if (!node || typeof node !== "object" || depth > 5) return node;
+      if (Array.isArray(node)) return node.map((item) => compactSchema(item, depth + 1));
+      const clean = {};
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "$schema" || k === "title" || k === "examples" || k === "default") continue;
+        if (k === "additionalProperties" && v === true) continue;
+        if (k === "description") {
+          clean.description = truncateDesc(v, depth === 0 ? 180 : 120);
+        } else if (k === "properties" && v && typeof v === "object") {
+          const props = {};
+          for (const [pk, pv] of Object.entries(v)) props[pk] = compactSchema(pv, depth + 1);
+          clean.properties = props;
+        } else if (k === "items" || k === "anyOf" || k === "oneOf" || k === "allOf") {
+          clean[k] = compactSchema(v, depth + 1);
+        } else {
+          clean[k] = v;
+        }
+      }
+      return clean;
+    };
     const out = [];
     for (const [nsName, info] of this.toolMap.entries()) {
       out.push({
         type: "function",
         function: {
           name: nsName,
-          description: `[MCP:${info.server}] ${info.schema.description || info.name}`,
-          parameters: info.schema.inputSchema || { type: "object", properties: {} },
+          description: `[MCP:${info.server}] ${truncateDesc(info.schema.description || info.name, 180)}`,
+          parameters: compactSchema(info.schema.inputSchema || { type: "object", properties: {} }),
         },
       });
     }
@@ -264,7 +321,9 @@ export class McpManager {
     let parsed = {};
     try {
       parsed = typeof rawArgs === "string" ? JSON.parse(rawArgs || "{}") : rawArgs || {};
-    } catch {}
+    } catch (e) {
+      return `ERROR: Malformed JSON arguments for ${name}: ${e.message}. Retry with valid JSON.`;
+    }
     try {
       return await info.client.callTool(info.name, parsed);
     } catch (e) {
