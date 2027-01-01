@@ -1,6 +1,6 @@
 # revilend-code (`rc`)
 
-[./demo.gif]
+![revilend-code demo](./demo.gif)
 
 Zero-dependency, OpenCode-style full-screen TUI AI coding agent built for **Android Termux** and desktop terminals.
 
