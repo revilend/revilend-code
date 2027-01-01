@@ -22,7 +22,7 @@ import { copyToClipboard, executeTool, generateAgentsMd, getGitBranch, isAllowed
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.15.3";
+const VERSION = "0.15.4";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -105,6 +105,7 @@ function loadConfig() {
         favoriteModels: favs,
         lang: parsed.lang === "en" ? "en" : "uz",
         theme: parsed.theme && THEMES[parsed.theme] ? parsed.theme : "midnight",
+        confirmTools: parsed.confirmTools === true,
       };
     }
   } catch {}
@@ -117,6 +118,7 @@ function loadConfig() {
     favoriteModels: [],
     lang: "uz",
     theme: "midnight",
+    confirmTools: false,
   };
 }
 
@@ -126,12 +128,13 @@ function saveConfig(cfg) {
 }
 
 function parseArgs(argv) {
-  const opts = { prompt: "", plan: false, yes: false, setup: false, demoUi: false, theme: "", version: false };
+  const opts = { prompt: "", plan: false, yes: false, ask: false, setup: false, demoUi: false, theme: "", version: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-p" || a === "--prompt") opts.prompt = argv[++i] || "";
     else if (a === "--plan") opts.plan = true;
     else if (a === "-y" || a === "--yes") opts.yes = true;
+    else if (a === "--ask" || a === "--confirm") opts.ask = true;
     else if (a === "--setup") opts.setup = true;
     else if (a === "--demo-ui") opts.demoUi = true;
     else if (a === "--theme") opts.theme = argv[++i] || "";
@@ -312,7 +315,7 @@ async function runHeadlessPrompt(cfg, root, prompt, opts) {
         const res = await executeTool(tc.function.name, tc.function.arguments || "{}", {
           root,
           planMode: mode === "plan",
-          autoYes: opts.yes,
+          autoYes: opts.yes ? true : !(opts.ask || cfg.confirmTools === true),
           theme,
           askConfirm: async () => false,
         });
@@ -330,7 +333,7 @@ async function runHeadlessPrompt(cfg, root, prompt, opts) {
 async function startInteractiveTui(cfg, root, opts) {
   let activeRoot = root;
   let apiMessages = [{ role: "system", content: buildSystemPrompt(activeRoot, opts.plan ? "plan" : "build", cfg.lang) }];
-  let autoYes = Boolean(opts.yes);
+  let autoYes = opts.yes ? true : !(opts.ask || cfg.confirmTools === true);
   let liveServer = null;
   let showThinking = true;
   let msgSeq = 0;
