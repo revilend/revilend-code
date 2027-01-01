@@ -189,7 +189,7 @@ const VENDOR_LABELS = {
   lmstudio: "LM Studio",
 };
 
-const NON_CHAT_RE = /(?:^|[-_/.:])(lyria|whisper|tts|imagen|veo|embed|embeddings?|rerank|moderation|dall-e|flux|sdxl|stable-diffusion|audio-preview|clip-preview)(?:$|[-_/.:])/i;
+const NON_CHAT_RE = /(?:^|[-_/.:])(lyria|whisper|tts|imagen|veo|embed|embeddings?|rerank|moderation|dall-e|flux|sdxl|stable-diffusion|audio-preview|clip-preview|flash-image|pro-image|image-generation|batch)(?:$|[-_/.:])/i;
 
 export function isNonChatModel(id) {
   return NON_CHAT_RE.test(String(id || ""));
@@ -287,7 +287,7 @@ export async function fetchModels(cfg) {
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.15.0" };
+    const headers = { "User-Agent": "revilend-code/0.15.1" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -348,7 +348,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.15.0",
+    "User-Agent": "revilend-code/0.15.1",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -402,7 +402,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   const headers = {
     "Content-Type": "application/json",
     "Accept": "text/event-stream",
-    "User-Agent": "revilend-code/0.15.0",
+    "User-Agent": "revilend-code/0.15.1",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {

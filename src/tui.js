@@ -1299,7 +1299,8 @@ export class FullScreenTUI {
     const botBorder = `${theme.surface}${theme.border}╰${"─".repeat(mw - 2)}╯${RST}`;
     const row = (content) => {
       const pad = Math.max(0, mw - 4 - visLen(content));
-      return `${theme.surface}${theme.border}│${RST}${theme.surface} ${content}${" ".repeat(pad)} ${theme.border}│${RST}`;
+      const fixed = String(content).replaceAll(RST, RST + theme.surface);
+      return `${theme.surface}${theme.border}│${RST}${theme.surface} ${fixed}${" ".repeat(pad)} ${theme.surface}${theme.border}│${RST}`;
     };
 
     box.push(topBorder);
@@ -1363,7 +1364,7 @@ export class FullScreenTUI {
       if (tabs.length > 1) {
         const tabParts = tabs.map((t) => {
           const active = (m.tab || "all") === t.id;
-          if (active) return `${theme.selBg}${theme.selFg}${BOLD} ${t.label} ${RST}`;
+          if (active) return `${String(theme.selBg || theme.surfaceHi).replace("\x1b[38;", "\x1b[48;")}${theme.selFg || theme.text}${BOLD} ${t.label} ${RST}`;
           return `${theme.surfaceHi}${theme.sub} ${t.label} ${RST}`;
         });
         box.push(row(tabParts.join(`${theme.surface} `)));
@@ -1426,7 +1427,7 @@ export class FullScreenTUI {
             const ctxSel = ctxShort ? `${rb}${theme.sub}${ctxShort}${RST}${rb} ` : "";
             const gap = Math.max(0, inner - 2 - nameMax - rightVis);
             box.push(
-              `${theme.surface}${theme.border}│${RST} ${rb}${theme.primary}▎${RST}${rb} ${BOLD}${theme.text}${nameStr}${RST}${rb}${" ".repeat(gap)}${ctxSel}${freeCol}${RST} ${theme.border}│${RST}`
+              `${theme.surface}${theme.border}│${RST}${theme.surface} ${rb}${theme.primary}▎${RST}${rb} ${BOLD}${theme.text}${nameStr}${RST}${rb}${" ".repeat(gap)}${ctxSel}${freeCol}${RST}${theme.surface} ${theme.border}│${RST}`
             );
           } else {
             const gap = Math.max(0, inner - 2 - nameMax - rightVis);
