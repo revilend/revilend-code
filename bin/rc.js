@@ -23,7 +23,7 @@ import { McpManager } from "../src/mcp.js";
 import { repairToolName, parseAndRepairArgs, isContextOverflowError, estimateContextBreakdown, pruneOldToolOutputs, compactMessagesSafe } from "../src/repair.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.17.0";
+const VERSION = "0.17.1";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",

@@ -1723,7 +1723,7 @@ export class FullScreenTUI {
     }
 
     // Repaint entire alternate screen cleanly in one write (zero flicker)
-    const out = "\x1b[H\x1b[2J\x1b[3J" + frame.slice(0, rows).map((l) => l + "\x1b[K").join("\n");
+    const out = "\x1b[?2026h\x1b[H" + frame.slice(0, rows).map((l) => l + "\x1b[K").join("\n") + "\x1b[J\x1b[?2026l";
     process.stdout.write(out);
   }
 }
