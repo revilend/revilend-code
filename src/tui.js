@@ -1126,15 +1126,10 @@ export class FullScreenTUI {
 
     // Input line: crisp › prompt chevron + visible cursor + dim placeholder
     let inputLine;
-    if (!this.input && !this.busy) {
+    if (!this.input) {
       const phText = cfg.lang === "en" ? "Ask anything... (/ menu)" : "Xabar yozing... (/ menyu)";
       const ph = truncPlain(phText, contentW - 4);
       inputLine = `${BOLD}${modeColor}›${RST} ${modeColor}█${RST}${theme.sub}${ph}${RST}`;
-    } else if (this.busy) {
-      const dots = ["▖", "▘", "▝", "▗", "▖", "▘", "▝", "▗"];
-      const escTip = contentW >= 28 ? " · esc×2" : "";
-      const label = truncPlain(this.busyLabel, Math.max(6, contentW - 2 - escTip.length));
-      inputLine = `${theme.primary}${dots[this.busyFrame]} ${label}${RST}${theme.sub}${escTip}${RST}`;
     } else {
       const shown = truncPlain(this.input, contentW - 3);
       inputLine = `${BOLD}${modeColor}›${RST} ${theme.text}${shown}${modeColor}█${RST}`;
@@ -1530,7 +1525,10 @@ export class FullScreenTUI {
     const cfg = this.handlers.getConfig();
 
     const frame = [];
-    const footerLeft = `${theme.ok}⊙${RST} ${theme.sub}${this.handlers.getMcpCount()} MCP${RST}`;
+    const dots = ["▖", "▘", "▝", "▗", "▖", "▘", "▝", "▗"];
+    const footerLeft = this.busy
+      ? `${theme.primary}${dots[this.busyFrame]} ${truncPlain(this.busyLabel, Math.max(8, cols - 26))}${RST}${theme.sub} · esc×2${RST}`
+      : `${theme.ok}⊙${RST} ${theme.sub}${this.handlers.getMcpCount()} MCP${RST}`;
     const footerRight = `${theme.sub}${cfg.provider} · ${theme.primary}${theme.name}${RST}`;
     const footerGap = Math.max(1, cols - 2 - visLen(footerLeft) - visLen(footerRight));
     const footer = ` ${footerLeft}${" ".repeat(footerGap)}${footerRight}`;
