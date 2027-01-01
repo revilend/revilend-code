@@ -24,7 +24,7 @@ import { repairToolName, parseAndRepairArgs, isContextOverflowError, estimateCon
 import { EXECUTE_SCHEMA, SUBAGENT_SCHEMA, buildCompactMcpCatalog, runCodeMode, runSubagent } from "../src/codemode.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.18.1";
+const VERSION = "0.19.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -154,7 +154,7 @@ function buildSystemPrompt(root, mode, lang = "uz") {
       ? "MODE: PLAN (read-only). Inspect files and propose a concise plan. You may write Markdown plan files only inside .recode/plans/ or .opencode/plans/. Do NOT edit project files or run bash."
       : mode === "ask"
       ? "MODE: ASK (direct chat). Answer concisely without calling tools."
-      : "MODE: BUILD. Inspect files before editing, make minimal clean edits, user approves every write/exec.";
+      : "MODE: BUILD. Work thoroughly and iteratively: (1) inspect relevant files/state first, (2) plan cleanly, (3) implement complete production-grade changes without stubs or shortcuts, (4) run real verification/QA/tests after writing, and (5) fix every real error or warning found before stopping. Do not settle for a broken or incomplete first draft.";
   const parts = [
     `You are revilend-code v${VERSION}, a concise, practical AI coding agent running inside ${root}.`,
     modeText,
@@ -322,7 +322,7 @@ async function runHeadlessPrompt(cfg, root, prompt, opts) {
           theme,
           askConfirm: async () => false,
         });
-        messages.push({ role: "tool", tool_call_id: tc.id, content: String(res).slice(0, 6000) });
+        messages.push({ role: "tool", tool_call_id: tc.id, content: String(res).slice(0, 16000) });
       }
     }
     spinner.stop();
@@ -678,6 +678,19 @@ async function startInteractiveTui(cfg, root, opts) {
         const res = copyToClipboard(target);
         if (res.ok) tui.flash(`Nusxalandi (${res.method})`);
         else tui.addMessage({ role: "system", text: "Clipboard topilmadi (termux-api o'rnating)." });
+        return;
+      }
+      if (cmd === "/effort") {
+        const sub = String(arg || "").trim().toLowerCase();
+        const allowed = ["auto", "low", "medium", "high", "off"];
+        if (allowed.includes(sub)) {
+          cfg.effort = sub;
+          saveConfig(cfg);
+          tui.addMessage({ role: "system", text: `/effort → ${cfg.effort} (OpenRouter reasoning)` });
+          tui.flash(`Effort: ${cfg.effort}`);
+        } else {
+          tui.addMessage({ role: "system", text: `Hozirgi effort: \`${cfg.effort || "auto"}\`\nIshlatish: /effort auto | low | medium | high | off` });
+        }
         return;
       }
       if (cmd === "/codemode") {
@@ -1297,7 +1310,7 @@ async function startInteractiveTui(cfg, root, opts) {
         let hitStepLimit = false;
         for (let step = 0; step < maxSteps; step++) {
           if (signal.aborted) break;
-          if (apiMessages.length > 14) pruneOldToolOutputs(apiMessages, 6, 360);
+          if (apiMessages.length > 48) pruneOldToolOutputs(apiMessages, 12, 1800);
           const allTools = [...TOOL_SCHEMAS, ASK_QUESTION_SCHEMA, EXECUTE_SCHEMA, SUBAGENT_SCHEMA, ...(cfg.codemode ? [] : mcp.getToolSchemas())];
           const stepStartAt = Date.now();
           let thinkStartAt = 0;
@@ -1345,7 +1358,7 @@ async function startInteractiveTui(cfg, root, opts) {
           } catch (streamErr) {
             if (!signal.aborted && compactRetries < 2 && isContextOverflowError(streamErr.message)) {
               compactRetries += 1;
-              pruneOldToolOutputs(apiMessages, 4, 220);
+              pruneOldToolOutputs(apiMessages, 8, 600);
               const res = compactMessagesSafe(apiMessages, 6);
               if (res.compacted) apiMessages = res.messages;
               tui.addMessage({ role: "system", text: `Kontekst to'ldi — avtomatik siqilib qayta urinilmoqda (${compactRetries}/2)...` });
@@ -1484,7 +1497,7 @@ async function startInteractiveTui(cfg, root, opts) {
               });
               const shortCm = String(cmRes).replace(/\s+/g, " ").slice(0, 70);
               tui.addMessage({ role: "tool", ok: !String(cmRes).startsWith("ERROR"), text: `execute → ${shortCm}` });
-              apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(cmRes).slice(0, 6000) });
+              apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(cmRes).slice(0, 16000) });
               continue;
             }
 
@@ -1507,7 +1520,7 @@ async function startInteractiveTui(cfg, root, opts) {
               });
               const shortSa = String(saRes).replace(/\s+/g, " ").slice(0, 70);
               tui.addMessage({ role: "tool", ok: !String(saRes).startsWith("ERROR"), text: `subagent → ${shortSa}` });
-              apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(saRes).slice(0, 4000) });
+              apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(saRes).slice(0, 8000) });
               continue;
             }
 
@@ -1576,7 +1589,7 @@ async function startInteractiveTui(cfg, root, opts) {
             const resStr = String(result);
             const shortRes = resStr.replace(/\s+/g, " ").slice(0, 70);
             tui.addMessage({ role: "tool", ok: !resStr.startsWith("ERROR"), text: `${name} → ${shortRes}` });
-            apiMessages.push({ role: "tool", tool_call_id: tc.id, content: resStr.slice(0, 6000) });
+            apiMessages.push({ role: "tool", tool_call_id: tc.id, content: resStr.slice(0, 16000) });
           }
         }
         if (hitStepLimit) {

@@ -316,7 +316,7 @@ export async function fetchModels(cfg) {
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.18.1" };
+    const headers = { "User-Agent": "revilend-code/0.19.0" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -377,7 +377,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.18.1",
+    "User-Agent": "revilend-code/0.19.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -431,7 +431,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   const headers = {
     "Content-Type": "application/json",
     "Accept": "text/event-stream",
-    "User-Agent": "revilend-code/0.18.1",
+    "User-Agent": "revilend-code/0.19.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -439,9 +439,23 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
     headers["X-Title"] = "revilend-code";
   }
 
+  const isOpenRouter = baseUrl.includes("openrouter.ai");
+  const usePromptCache = isOpenRouter && cfg.promptCache !== false;
+  const wireMessages = usePromptCache
+    ? messages.map((msg, idx) => {
+        if (msg && msg.role === "system" && idx === 0 && typeof msg.content === "string" && msg.content.length > 200) {
+          return {
+            ...msg,
+            content: [{ type: "text", text: msg.content, cache_control: { type: "ephemeral" } }],
+          };
+        }
+        return msg;
+      })
+    : messages;
+
   const payload = {
     model: cfg.model,
-    messages,
+    messages: wireMessages,
     temperature: 0.2,
     stream: true,
   };
@@ -455,12 +469,27 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   }
 
   const reqStartAt = Date.now();
-  const res = await fetchWithRetry(`${baseUrl}/chat/completions`, {
+  let res = await fetchWithRetry(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers,
     body: JSON.stringify(payload),
     ...(options.signal ? { signal: options.signal } : {}),
   }, options, callbacks.onRetry || null);
+
+  // Safe fallback if a model/endpoint rejects cache_control array content or reasoning effort
+  if (res.status === 400 && (usePromptCache || payload.reasoning)) {
+    const errClone = await res.clone().text().catch(() => "");
+    if (/cache_control|reasoning|effort|content.*string|multipart|array/i.test(errClone)) {
+      const fallbackPayload = { ...payload, messages };
+      delete fallbackPayload.reasoning;
+      res = await fetchWithRetry(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(fallbackPayload),
+        ...(options.signal ? { signal: options.signal } : {}),
+      }, options, callbacks.onRetry || null);
+    }
+  }
 
   if (!res.ok) {
     const text = await res.text();

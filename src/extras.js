@@ -120,7 +120,7 @@ export async function fetchUrlText(rawUrl, timeoutMs = 10000, maxChars = 6000) {
   try {
     const res = await fetch(u.href, {
       signal: ac.signal,
-      headers: { "User-Agent": "revilend-code/0.18.1" },
+      headers: { "User-Agent": "revilend-code/0.19.0" },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const ct = (res.headers.get("content-type") || "").toLowerCase();
