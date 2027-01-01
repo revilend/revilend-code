@@ -123,20 +123,131 @@ export function maskApiKey(key) {
   return `****${s.slice(-4)}`;
 }
 
+const VENDOR_LABELS = {
+  google: "Google",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  deepseek: "DeepSeek",
+  qwen: "Qwen",
+  "meta-llama": "Meta",
+  meta: "Meta",
+  nvidia: "Nvidia",
+  mistralai: "Mistral",
+  mistral: "Mistral",
+  recursive: "Recursive",
+  liquid: "Liquid",
+  "z-ai": "Z-AI",
+  "x-ai": "xAI",
+  moonshotai: "Moonshot",
+  cohere: "Cohere",
+  minimax: "MiniMax",
+  stepfun: "StepFun",
+  "arcee-ai": "Arcee",
+  alibaba: "Qwen",
+  groq: "Groq",
+  ollama: "Ollama",
+  lmstudio: "LM Studio",
+};
+
+const NON_CHAT_RE = /(?:^|[-_/.:])(lyria|whisper|tts|imagen|veo|embed|embeddings?|rerank|moderation|dall-e|flux|sdxl|stable-diffusion|audio-preview|clip-preview)(?:$|[-_/.:])/i;
+
+export function isNonChatModel(id) {
+  return NON_CHAT_RE.test(String(id || ""));
+}
+
+export function detectModelVendor(id, provider = "openrouter") {
+  const clean = String(id || "").replace(/^~+/, "").replace(/^models\//i, "").trim();
+  const slashIdx = clean.indexOf("/");
+  let key = "";
+  if (slashIdx > 0) {
+    key = clean.slice(0, slashIdx).toLowerCase();
+  } else if (provider === "gemini" || /^gemini|^gemma/i.test(clean)) {
+    key = "google";
+  } else {
+    key = String(provider || "openrouter").toLowerCase();
+  }
+  const label = VENDOR_LABELS[key] || (key.charAt(0).toUpperCase() + key.slice(1));
+  const bucket = key === "google" || /^gemini|^gemma/i.test(clean) ? "google" : (provider === "gemini" ? "google" : provider);
+  return { key, label, bucket };
+}
+
+const UPPER_TOKENS = new Set(["gpt", "glm", "lfm", "llm", "ai", "vl", "r1", "o1", "o3", "o4", "coder"]);
+const DROP_TOKENS = new Set(["it", "instruct", "exp", "preview", "chat"]);
+
+export function prettifyModelName(id, rawName = "") {
+  const cleanId = String(id || "")
+    .replace(/^~+/, "")
+    .replace(/^models\//i, "")
+    .replace(/:free$/i, "")
+    .trim();
+
+  // Prefer API display name when concise and clean (e.g. OpenRouter "Google: Gemma 4 26B")
+  if (rawName && typeof rawName === "string") {
+    let n = rawName.trim()
+      .replace(/\(free\)/ig, "")
+      .replace(/^[A-Za-z0-9\-._ ]+:\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (n && n.length <= 30 && !n.includes("/")) {
+      return n;
+    }
+  }
+
+  const slug = cleanId.includes("/") ? cleanId.slice(cleanId.lastIndexOf("/") + 1) : cleanId;
+  const parts = slug.split("-").filter(Boolean);
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const tok = parts[i];
+    const low = tok.toLowerCase();
+    // Skip trailing noisy qualifiers when there are already >= 2 meaningful tokens
+    if (i >= 2 && (DROP_TOKENS.has(low) || /^a\d+b$/i.test(low) || /^\d{4}$/.test(low))) continue;
+    if (/^\d+(?:\.\d+)?b$/i.test(tok)) {
+      out.push(tok.toUpperCase());
+    } else if (/^v\d/i.test(tok)) {
+      out.push(tok.toLowerCase());
+    } else if (UPPER_TOKENS.has(low)) {
+      out.push(tok.toUpperCase());
+    } else if (/^\d/.test(tok)) {
+      out.push(tok);
+    } else {
+      out.push(tok.charAt(0).toUpperCase() + tok.slice(1));
+    }
+  }
+  return out.join(" ") || slug || cleanId;
+}
+
+export function buildModelItem(id, opts = {}) {
+  const provider = opts.provider || "openrouter";
+  const v = detectModelVendor(id, provider);
+  const promptPrice = Number(opts.promptPrice || 0) || 0;
+  const completionPrice = Number(opts.completionPrice || 0) || 0;
+  const isFree = opts.free !== undefined
+    ? Boolean(opts.free)
+    : String(id || "").includes(":free") || (promptPrice === 0 && completionPrice === 0);
+  const contextLength = Number(opts.contextLength || 0) || guessContextLength(id);
+  return {
+    id: String(id || "").trim(),
+    displayName: prettifyModelName(id, opts.rawName || ""),
+    vendor: v.key,
+    vendorLabel: v.label,
+    bucket: v.bucket,
+    group: v.bucket === "google" ? "Google" : (PROVIDERS[provider]?.label || provider),
+    free: isFree,
+    contextLength,
+    promptPrice,
+    completionPrice,
+  };
+}
+
 export async function fetchModels(cfg) {
   const baseUrl = String(cfg.baseUrl || "").replace(/\/+$/, "");
-  const fallback = (PROVIDERS[cfg.provider]?.curated || []).map((id) => ({
-    id,
-    group: PROVIDERS[cfg.provider]?.label || cfg.provider,
-    free: id.includes(":free"),
-    contextLength: guessContextLength(id),
-    promptPrice: 0,
-    completionPrice: 0,
-  }));
+  const fallback = (PROVIDERS[cfg.provider]?.curated || [])
+    .filter((id) => !isNonChatModel(id))
+    .map((id) => buildModelItem(id, { provider: cfg.provider, free: id.includes(":free") || cfg.provider === "ollama" || cfg.provider === "lmstudio" }));
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.9.2" };
+    const headers = { "User-Agent": "revilend-code/0.11.0" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -153,20 +264,20 @@ export async function fetchModels(cfg) {
     const mapped = list
       .map((m) => {
         const id = String(m.id || m.name || "").trim();
-        if (!id) return null;
+        if (!id || isNonChatModel(id)) return null;
         const pricing = m.pricing || {};
         const promptPrice = Number(pricing.prompt || 0) || 0;
         const completionPrice = Number(pricing.completion || 0) || 0;
         const isFree = id.includes(":free") || (promptPrice === 0 && completionPrice === 0);
         const contextLength = Number(m.context_length || m.top_provider?.context_length || 0) || guessContextLength(id);
-        return {
-          id,
-          group: PROVIDERS[cfg.provider]?.label || cfg.provider,
-          free: Boolean(isFree),
+        return buildModelItem(id, {
+          provider: cfg.provider,
+          rawName: m.id && m.name && m.name !== m.id ? m.name : "",
+          free: isFree,
           contextLength,
           promptPrice,
           completionPrice,
-        };
+        });
       })
       .filter(Boolean);
 
@@ -176,7 +287,8 @@ export async function fetchModels(cfg) {
       const cb = curatedSet.has(b.id) ? 0 : 1;
       if (ca !== cb) return ca - cb;
       if (a.free !== b.free) return a.free ? -1 : 1;
-      return a.id.localeCompare(b.id);
+      if (a.bucket !== b.bucket) return a.bucket === "google" ? -1 : 1;
+      return a.displayName.localeCompare(b.displayName);
     });
     return mapped.slice(0, 150);
   } catch {
@@ -196,7 +308,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.9.2",
+    "User-Agent": "revilend-code/0.11.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -250,7 +362,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   const headers = {
     "Content-Type": "application/json",
     "Accept": "text/event-stream",
-    "User-Agent": "revilend-code/0.9.2",
+    "User-Agent": "revilend-code/0.11.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {

@@ -7,7 +7,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 
 import { getTheme, THEMES, BOLD, DIM } from "../src/themes.js";
-import { PROVIDERS, resolveApiKey, maskApiKey, guessContextLength, callChatCompletion, streamChatCompletion } from "../src/providers.js";
+import { PROVIDERS, resolveApiKey, maskApiKey, guessContextLength, prettifyModelName, callChatCompletion, streamChatCompletion } from "../src/providers.js";
 import {
   card,
   formatDiffLines,
@@ -21,7 +21,7 @@ import { executeTool, generateAgentsMd, getGitBranch, isAllowedPlanFile, startLi
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.10.0";
+const VERSION = "0.11.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -571,7 +571,7 @@ async function startInteractiveTui(cfg, root, opts) {
       apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode) };
       apiMessages.push({ role: "user", content: text });
       tui.addMessage({ role: "user", text });
-      tui.startBusy(`${cfg.model.split("/").pop()} fikrlayapti...`);
+      tui.startBusy(`${prettifyModelName(cfg.model)} fikrlayapti...`);
 
       activeAbort = new AbortController();
       const signal = activeAbort.signal;

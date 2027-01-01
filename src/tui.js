@@ -1,7 +1,7 @@
 // Zero-dependency full-screen OpenCode-style TUI engine for Android Termux & Desktop.
 
 import { RST, BOLD, DIM, THEMES, getTheme } from "./themes.js";
-import { PROVIDERS, fetchModels, guessContextLength, maskApiKey } from "./providers.js";
+import { PROVIDERS, buildModelItem, fetchModels, guessContextLength, maskApiKey, prettifyModelName } from "./providers.js";
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
@@ -367,18 +367,21 @@ export class FullScreenTUI {
 
   openModelsModal() {
     const cfg = this.handlers.getConfig();
-    const curated = (PROVIDERS[cfg.provider]?.curated || []).map((id) => ({
-      id,
-      group: PROVIDERS[cfg.provider]?.label || cfg.provider,
-      free: id.includes(":free"),
-    }));
+    const curated = (PROVIDERS[cfg.provider]?.curated || []).map((id) =>
+      buildModelItem(id, {
+        provider: cfg.provider,
+        free: id.includes(":free") || cfg.provider === "ollama" || cfg.provider === "lmstudio",
+      })
+    );
     const initial = this.modelCache && this.modelCache.provider === cfg.provider ? this.modelCache.items : curated;
     this.modal = {
       type: "models",
       query: "",
       idx: 0,
+      tab: "all",
+      provider: cfg.provider,
       items: initial,
-      status: "Yangilanmoqda...",
+      status: "Loading…",
     };
     this.paletteOpen = false;
     this.render();
@@ -387,10 +390,26 @@ export class FullScreenTUI {
       if (!this.modal || this.modal.type !== "models") return;
       this.modelCache = { provider: cfg.provider, items };
       this.modal.items = items;
-      this.modal.status = `${items.length} model`;
+      this.modal.status = `${items.length} models`;
       this.modal.idx = Math.min(this.modal.idx, Math.max(0, this.getModalFiltered().length - 1));
       this.render();
     });
+  }
+
+  getModelTabs() {
+    const m = this.modal;
+    if (!m || m.type !== "models") return [];
+    const items = m.items || [];
+    const hasGoogle = items.some((it) => it.bucket === "google");
+    const nonGoogle = items.filter((it) => it.bucket !== "google");
+    const pLabel = PROVIDERS[m.provider]?.label || m.provider || "Other";
+    const tabs = [{ id: "all", label: "All" }];
+    if (hasGoogle) tabs.push({ id: "google", label: "Google" });
+    if (nonGoogle.length && hasGoogle) {
+      tabs.push({ id: "other", label: m.provider === "openrouter" ? "OpenRouter" : pLabel });
+    }
+    if (items.some((it) => it.free)) tabs.push({ id: "free", label: "Free" });
+    return tabs;
   }
 
   openThemesModal() {
@@ -457,15 +476,37 @@ export class FullScreenTUI {
 
   getModalFiltered() {
     if (!this.modal) return [];
+    let base = this.modal.items || [];
+    if (this.modal.type === "models") {
+      const tab = this.modal.tab || "all";
+      if (tab === "google") base = base.filter((it) => it.bucket === "google");
+      else if (tab === "other") base = base.filter((it) => it.bucket !== "google");
+      else if (tab === "free") base = base.filter((it) => it.free);
+    }
     const q = (this.modal.query || "").trim().toLowerCase();
-    if (!q) return this.modal.items;
-    return this.modal.items.filter(
-      (it) =>
-        String(it.id || "").toLowerCase().includes(q) ||
-        String(it.title || "").toLowerCase().includes(q) ||
-        String(it.label || "").toLowerCase().includes(q) ||
-        String(it.desc || "").toLowerCase().includes(q)
-    );
+    if (q) {
+      base = base.filter(
+        (it) =>
+          String(it.id || "").toLowerCase().includes(q) ||
+          String(it.displayName || "").toLowerCase().includes(q) ||
+          String(it.vendorLabel || "").toLowerCase().includes(q) ||
+          String(it.group || "").toLowerCase().includes(q) ||
+          String(it.title || "").toLowerCase().includes(q) ||
+          String(it.label || "").toLowerCase().includes(q) ||
+          String(it.desc || "").toLowerCase().includes(q)
+      );
+    }
+    if (this.modal.type === "models") {
+      // Keep Google cleanly grouped together and separate from OpenRouter/other
+      const g = [];
+      const o = [];
+      for (const it of base) {
+        if (it.bucket === "google") g.push(it);
+        else o.push(it);
+      }
+      return [...g, ...o];
+    }
+    return base;
   }
 
   async onKey(buf) {
@@ -784,6 +825,18 @@ export class FullScreenTUI {
 
     const list = this.getModalFiltered();
 
+    if (m.type === "models" && (s === "\x1b[D" || s === "\x1b[C" || s === "\t")) {
+      const tabs = this.getModelTabs();
+      if (tabs.length > 1) {
+        const curIdx = Math.max(0, tabs.findIndex((t) => t.id === (m.tab || "all")));
+        const step = s === "\x1b[D" ? -1 : 1;
+        m.tab = tabs[(curIdx + step + tabs.length) % tabs.length].id;
+        m.idx = 0;
+        this.render();
+      }
+      return;
+    }
+
     if (s === "\x1b[A") {
       if (list.length) {
         m.idx = (m.idx - 1 + list.length) % list.length;
@@ -805,7 +858,7 @@ export class FullScreenTUI {
         const chosen = list[m.idx]?.id || m.query.trim();
         if (chosen) {
           this.handlers.setModel(chosen, list[m.idx] || null);
-          this.flash(`Model: ${chosen}`);
+          this.flash(`Model: ${list[m.idx]?.displayName || prettifyModelName(chosen)}`);
         }
         this.modal = null;
         this.render();
@@ -959,15 +1012,16 @@ export class FullScreenTUI {
       inputLine = `${BOLD}${modeColor}›${RST} ${theme.text}${shown}${modeColor}█${RST}`;
     }
 
-    // Meta line: clean model name + free/cost pill on the right
+    // Meta line: clean readable model name + free/cost pill on the right
     const rawModel = String(cfg.model || "model");
     const isFree = rawModel.endsWith(":free");
-    const cleanModel = isFree ? rawModel.slice(0, -5) : rawModel;
-    const badgePlain = isFree ? "free" : costLabel;
-    const badgeColored = isFree ? `${theme.ok}free${RST}` : `${theme.primary}${costLabel}${RST}`;
-    const modelShort = truncPlain(cleanModel, Math.max(8, contentW - badgePlain.length - 2));
-    const metaGap = Math.max(1, contentW - modelShort.length - badgePlain.length);
-    const metaLine = `${theme.sub}${modelShort}${" ".repeat(metaGap)}${badgeColored}`;
+    const cleanModel = prettifyModelName(rawModel);
+    const badgePlain = isFree ? "FREE" : costLabel;
+    const badgeColored = isFree ? `${theme.freePill || theme.ok} FREE ${RST}` : `${theme.primary}${costLabel}${RST}`;
+    const badgeVis = isFree ? 6 : badgePlain.length;
+    const modelShort = truncPlain(cleanModel, Math.max(8, contentW - badgeVis - 2));
+    const metaGap = Math.max(1, contentW - modelShort.length - badgeVis);
+    const metaLine = `${theme.text}${modelShort}${RST}${" ".repeat(metaGap)}${badgeColored}`;
 
     const botLine = ` ${bCol}╰${"─".repeat(innerW)}╯${RST}`;
 
@@ -1000,9 +1054,10 @@ export class FullScreenTUI {
       const cmdCol = padPlain(item.cmd, 11);
       const descCol = padPlain(item.desc, Math.max(8, w - 14));
       if (isSel) {
-        out.push(` ${theme.selBg}${theme.selFg}${BOLD} ${cmdCol}${descCol} ${RST}`);
+        const rb = theme.rowSelBg || theme.surfaceHi;
+        out.push(` ${rb}${theme.primary}▎${BOLD}${theme.text}${cmdCol}${RST}${rb}${theme.sub}${descCol} ${RST}`);
       } else {
-        out.push(` ${theme.surfaceHi}${theme.primary} ${cmdCol}${theme.sub}${descCol} ${RST}`);
+        out.push(` ${theme.surface}${theme.primary} ${cmdCol}${theme.sub}${descCol} ${RST}`);
       }
     });
     return out;
@@ -1117,8 +1172,8 @@ export class FullScreenTUI {
         ["Ctrl+P", "Open command palette"],
         ["Ctrl+L", "Clear chat history"],
         ["Ctrl+C", "Cancel modal / exit"],
-        ["/models", "Search & switch model"],
-        ["/themes", "Live preview 6 themes"],
+        ["/models", "Search & tabs (←→/Tab)"],
+        ["/themes", "Live preview 7 themes"],
         ["/connect", "Provider & masked key"],
       ];
       for (const [k, v] of pairs) {
@@ -1144,55 +1199,151 @@ export class FullScreenTUI {
     }
 
     const titleMap = {
-      models: "Search models",
+      models: "Models",
       themes: "Select theme",
       connect: "Connect provider",
       sessions: "Saved sessions",
     };
+    const list = this.getModalFiltered();
     const title = titleMap[m.type] || "Menu";
+    if (m.type === "models") {
+      const countTag = `${list.length}`;
+      const rightTag = "esc";
+      const midGap = Math.max(1, inner - title.length - countTag.length - rightTag.length - 3);
+      box.push(row(`${BOLD}${theme.primary}◆ ${theme.text}${title}${RST} ${DIM}${theme.sub}${countTag}${RST}${" ".repeat(midGap)}${theme.sub}${rightTag}${RST}`));
+
+      // Sleek provider tabs: All | Google | OpenRouter | Free
+      const tabs = this.getModelTabs();
+      if (tabs.length > 1) {
+        const tabParts = tabs.map((t) => {
+          const active = (m.tab || "all") === t.id;
+          if (active) return `${theme.selBg}${theme.selFg}${BOLD} ${t.label} ${RST}`;
+          return `${theme.surfaceHi}${theme.sub} ${t.label} ${RST}`;
+        });
+        box.push(row(tabParts.join(`${theme.surface} `)));
+      }
+      const searchStr = m.query
+        ? `${theme.accent}⌕${RST} ${theme.text}${truncPlain(m.query, inner - 4)}${theme.primary}█${RST}`
+        : `${theme.sub}⌕ Filter name or provider…${RST}`;
+      box.push(row(searchStr));
+      box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
+
+      const otherLabel = m.provider === "openrouter" ? "OpenRouter" : (PROVIDERS[m.provider]?.label || m.provider || "Other");
+      const maxRows = Math.max(5, Math.min(11, rows - 12));
+      if (!list.length) {
+        box.push(row(`${theme.sub}${m.query ? `Enter → custom: ${truncPlain(m.query, inner - 16)}` : "Hech narsa topilmadi"}${RST}`));
+      } else {
+        // Build visual rows including clean group headers when showing both Google and OpenRouter/other
+        const showHeaders = (m.tab || "all") === "all" && list.some((x) => x.bucket === "google") && list.some((x) => x.bucket !== "google");
+        const vRows = [];
+        let lastBucket = null;
+        const gCount = list.filter((x) => x.bucket === "google").length;
+        const oCount = list.length - gCount;
+        list.forEach((it, idx) => {
+          if (showHeaders && it.bucket !== lastBucket) {
+            lastBucket = it.bucket;
+            const isG = it.bucket === "google";
+            vRows.push({
+              kind: "header",
+              label: isG ? `Google · ${gCount}` : `${otherLabel} · ${oCount}`,
+              color: isG ? (theme.vendorGoogle || theme.accent) : (theme.vendorOpenRouter || theme.primarySoft),
+            });
+          }
+          vRows.push({ kind: "item", it, idx });
+        });
+
+        const selVIdx = Math.max(0, vRows.findIndex((r) => r.kind === "item" && r.idx === m.idx));
+        let start = Math.max(0, Math.min(selVIdx - Math.floor(maxRows / 2), vRows.length - maxRows));
+        if (start > 0 && vRows[start]?.kind === "item" && vRows[start - 1]?.kind === "header" && selVIdx >= start) {
+          start -= 1;
+        }
+        vRows.slice(start, start + maxRows).forEach((vr) => {
+          if (vr.kind === "header") {
+            const hText = ` ${vr.label} `;
+            const lineLen = Math.max(2, inner - hText.length);
+            box.push(row(`${BOLD}${vr.color}──${hText}${theme.border}${"─".repeat(Math.max(0, lineLen - 2))}${RST}`));
+            return;
+          }
+          const it = vr.it;
+          const isSel = vr.idx === m.idx;
+          const display = it.displayName || prettifyModelName(it.id);
+          const ctxShort = it.contextLength ? formatTokens(it.contextLength).padStart(4, " ") : "    ";
+          const freeVis = 6; // fixed column for crisp alignment
+          const rightVis = 5 + freeVis; // "128K " + " FREE "
+          const nameMax = Math.max(8, inner - rightVis - 3);
+          const nameStr = padPlain(truncPlain(display, nameMax), nameMax);
+          const ctxCol = `${DIM}${theme.sub}${ctxShort}${RST} `;
+          const freeCol = it.free ? `${theme.freePill || theme.ok} FREE ${RST}` : "      ";
+          if (isSel) {
+            const rb = theme.rowSelBg || theme.surfaceHi;
+            const ctxSel = ctxShort ? `${rb}${theme.sub}${ctxShort}${RST}${rb} ` : "";
+            const gap = Math.max(0, inner - 2 - nameMax - rightVis);
+            box.push(
+              `${theme.surface}${theme.border}│${RST} ${rb}${theme.primary}▎${RST}${rb} ${BOLD}${theme.text}${nameStr}${RST}${rb}${" ".repeat(gap)}${ctxSel}${freeCol}${RST} ${theme.border}│${RST}`
+            );
+          } else {
+            const gap = Math.max(0, inner - 2 - nameMax - rightVis);
+            box.push(row(`  ${theme.text}${nameStr}${" ".repeat(gap)}${ctxCol}${freeCol}${RST}`));
+          }
+        });
+      }
+
+      // Inspector bar showing exact raw model slug + vendor so names are pretty AND unambiguous
+      const cur = list[m.idx];
+      if (cur) {
+        const vTag = cur.bucket === "google" ? "Google" : (cur.vendorLabel || otherLabel || "");
+        const slugMax = Math.max(10, inner - vTag.length - 3);
+        const rawSlug = truncPlain(cur.id, slugMax);
+        const inspGap = Math.max(1, inner - rawSlug.length - vTag.length);
+        box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
+        box.push(row(`${DIM}${theme.sub}${rawSlug}${RST}${" ".repeat(inspGap)}${cur.bucket === "google" ? (theme.vendorGoogle || theme.accent) : (theme.vendorOpenRouter || theme.primarySoft)}${vTag}${RST}`));
+      }
+      box.push(row(`${theme.sub}${truncPlain("←→/tab filter · ↑↓ move · enter select", inner)}${RST}`));
+      box.push(botBorder);
+      return box;
+    }
+
     const escGap = Math.max(1, inner - title.length - 3);
     box.push(row(`${BOLD}${theme.text}${title}${RST}${" ".repeat(escGap)}${theme.sub}esc${RST}`));
-    const searchStr = m.query ? `${theme.text}${truncPlain(m.query, inner - 2)}${theme.primary}█${RST}` : `${theme.sub}/ type to filter...${RST}`;
+    const searchStr = m.query ? `${theme.text}${truncPlain(m.query, inner - 2)}${theme.primary}█${RST}` : `${theme.sub}⌕ type to filter…${RST}`;
     box.push(row(searchStr));
     box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
 
-    const list = this.getModalFiltered();
     const maxItems = Math.max(4, Math.min(9, rows - 10));
     if (!list.length) {
-      box.push(row(`${theme.sub}${m.type === "models" && m.query ? `Enter → custom: ${truncPlain(m.query, inner - 16)}` : "Hech narsa topilmadi"}${RST}`));
+      box.push(row(`${theme.sub}Hech narsa topilmadi${RST}`));
     } else {
       const start = Math.max(0, Math.min(m.idx - Math.floor(maxItems / 2), list.length - maxItems));
       list.slice(start, start + maxItems).forEach((it, i) => {
         const isSel = start + i === m.idx;
         let label = "";
-        if (m.type === "models") {
-          const badge = it.free ? " [free]" : "";
-          label = padPlain(truncPlain(it.id, inner - badge.length - 1), inner - badge.length - 1) + badge;
-        } else if (m.type === "themes") {
+        if (m.type === "themes") {
           const tObj = THEMES[it.id];
+          const sw = `${tObj.primary}██${tObj.accent}██${RST}`;
+          const txt = padPlain(truncPlain(`${it.id}  ${it.desc}`, inner - 8), inner - 8);
           if (isSel) {
-            label = padPlain(`● ${it.id}  ${it.desc}`, inner);
+            const rb = theme.rowSelBg || theme.surfaceHi;
+            box.push(`${theme.surface}${theme.border}│${RST} ${rb}${theme.primary}▎${RST}${rb} ${sw} ${BOLD}${theme.text}${txt}${RST} ${theme.border}│${RST}`);
           } else {
-            const sw = `${tObj.primary}██${tObj.accent}██${RST}`;
-            const txt = truncPlain(`${it.id}  ${it.desc}`, inner - 6);
             box.push(row(`  ${sw} ${theme.text}${txt}${RST}`));
-            return;
           }
+          return;
         } else if (m.type === "connect") {
-          label = padPlain(`${it.id} · ${it.note}`, inner);
+          label = padPlain(`${it.label || it.id} · ${it.note}`, inner - 2);
         } else if (m.type === "sessions") {
           const meta = `${it.count || 0}msg`;
-          const maxTitle = Math.max(8, inner - meta.length - 1);
+          const maxTitle = Math.max(8, inner - meta.length - 3);
           const t = truncPlain(it.title || it.id, maxTitle);
           label = padPlain(t, maxTitle) + " " + meta;
         } else {
-          label = padPlain(it.id, inner);
+          label = padPlain(it.id, inner - 2);
         }
 
         if (isSel) {
-          box.push(`${theme.surface}${theme.border}│${RST} ${theme.selBg}${theme.selFg}${BOLD}${padPlain(label, inner)}${RST} ${theme.border}│${RST}`);
+          const rb = theme.rowSelBg || theme.surfaceHi;
+          box.push(`${theme.surface}${theme.border}│${RST} ${rb}${theme.primary}▎${RST}${rb} ${BOLD}${theme.text}${padPlain(label, inner - 2)}${RST} ${theme.border}│${RST}`);
         } else {
-          box.push(row(`${theme.text}${label}${RST}`));
+          box.push(row(`  ${theme.text}${label}${RST}`));
         }
       });
     }
