@@ -82,7 +82,7 @@ export function formatCost(usd) {
 
 
 function styleInlineMd(line, theme) {
-  let out = String(line || "");
+  let out = String(line || "").replace(/<br\s*\/?>/gi, " ");
   // Inline `code`
   out = out.replace(/`([^`]+)`/g, (_, c) => `${theme.surface}${theme.primarySoft} ${c} ${RST}${theme.text}`);
   // **bold**
@@ -92,11 +92,100 @@ function styleInlineMd(line, theme) {
   return out;
 }
 
+function stripMdInline(s) {
+  return String(s || "")
+    .replace(/<br\s*\/?>/gi, ", ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\\\|/g, "|")
+    .trim();
+}
+
+function isTableSepLine(line) {
+  const t = String(line || "").trim();
+  if (!t.includes("|")) return false;
+  const cells = t.replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function parseTableRow(line) {
+  const sentinel = "\u0000PIPE\u0000";
+  const t = String(line || "").trim().replace(/\\\|/g, sentinel);
+  const inner = t.replace(/^\|/, "").replace(/\|$/, "");
+  return inner.split("|").map((c) => c.replace(new RegExp(sentinel, "g"), "|").trim());
+}
+
+function renderMdTable(headerRaw, bodyRaws, width, theme) {
+  const headers = parseTableRow(headerRaw).map(stripMdInline);
+  const rows = bodyRaws.map((r) => parseTableRow(r).map(stripMdInline));
+  const cols = headers.length;
+  if (cols < 2) return [];
+  const normRows = rows.map((r) => {
+    const out = r.slice(0, cols);
+    while (out.length < cols) out.push("");
+    return out;
+  });
+
+  // Natural column widths
+  const maxW = headers.map((h, ci) => {
+    let m = h.length;
+    for (const r of normRows) m = Math.max(m, (r[ci] || "").length);
+    return m;
+  });
+  const totalBoxW = maxW.reduce((a, b) => a + b, 0) + (cols * 3) + 1;
+
+  // Wide mode: crisp Unicode box table
+  if (totalBoxW <= Math.max(20, width)) {
+    const out = [];
+    const top = "┌" + maxW.map((w) => "─".repeat(w + 2)).join("┬") + "┐";
+    const mid = "├" + maxW.map((w) => "─".repeat(w + 2)).join("┼") + "┤";
+    const bot = "└" + maxW.map((w) => "─".repeat(w + 2)).join("┴") + "┘";
+    out.push(`  ${theme.border}${top}${RST}`);
+    const hLine = headers.map((h, ci) => ` ${BOLD}${theme.primary}${h.padEnd(maxW[ci])}${RST} `).join(`${theme.border}│${RST}`);
+    out.push(`  ${theme.border}│${RST}${hLine}${theme.border}│${RST}`);
+    out.push(`  ${theme.border}${mid}${RST}`);
+    for (const r of normRows) {
+      const rLine = r.map((c, ci) => ` ${theme.text}${(c || "").padEnd(maxW[ci])}${RST} `).join(`${theme.border}│${RST}`);
+      out.push(`  ${theme.border}│${RST}${rLine}${theme.border}│${RST}`);
+    }
+    out.push(`  ${theme.border}${bot}${RST}`);
+    return out;
+  }
+
+  // Narrow phone mode: clean stacked cards (zero broken pipes!)
+  const out = [];
+  const innerW = Math.max(16, width - 4);
+  for (let ri = 0; ri < normRows.length; ri++) {
+    const r = normRows[ri];
+    const titleText = r[0] || `#${ri + 1}`;
+    const shortTitle = truncPlain(titleText, Math.max(8, innerW - 2));
+    const fill = Math.max(1, width - 4 - shortTitle.length);
+    out.push(`  ${theme.border}╭─${RST} ${BOLD}${theme.primary}${shortTitle}${RST} ${theme.border}${"─".repeat(fill)}╮${RST}`);
+    for (let ci = 1; ci < cols; ci++) {
+      const val = r[ci];
+      if (!val) continue;
+      const label = headers[ci] ? `${headers[ci]}: ` : "";
+      const wrapped = wrapWords(`${label}${val}`, innerW);
+      wrapped.forEach((wl, idx) => {
+        if (idx === 0 && label && wl.startsWith(label)) {
+          const rest = wl.slice(label.length);
+          out.push(`  ${theme.border}│${RST} ${theme.sub}${label}${RST}${theme.text}${rest}${RST}`);
+        } else {
+          out.push(`  ${theme.border}│${RST} ${theme.text}${wl}${RST}`);
+        }
+      });
+    }
+    out.push(`  ${theme.border}╰${"─".repeat(Math.max(4, width - 1))}╯${RST}`);
+  }
+  return out;
+}
+
 function renderMdBlock(text, width, theme) {
   const out = [];
   const rawLines = String(text || "").split(/\r?\n/);
   let inCode = false;
-  for (const raw of rawLines) {
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
     const trimmed = raw.trim();
     if (trimmed.startsWith("```")) {
       inCode = !inCode;
@@ -114,6 +203,26 @@ function renderMdBlock(text, width, theme) {
       const code = truncPlain(raw, Math.max(8, width - 4));
       out.push(`  ${theme.border}│${RST} ${theme.primarySoft}${code}${RST}`);
       continue;
+    }
+    if (/^(?:---+|\*\*\*+)$/.test(trimmed)) {
+      out.push(`  ${theme.border}${"─".repeat(Math.max(8, Math.min(width, 48)))}${RST}`);
+      continue;
+    }
+    if (trimmed.includes("|") && i + 1 < rawLines.length && isTableSepLine(rawLines[i + 1])) {
+      const headerRaw = raw;
+      const bodyRaws = [];
+      let j = i + 2;
+      while (j < rawLines.length) {
+        const nextT = rawLines[j].trim();
+        if (!nextT || !nextT.includes("|") || /^```/.test(nextT)) break;
+        bodyRaws.push(rawLines[j]);
+        j++;
+      }
+      if (bodyRaws.length > 0) {
+        out.push(...renderMdTable(headerRaw, bodyRaws, width, theme));
+        i = j - 1;
+        continue;
+      }
     }
     if (/^#{1,3}\s+/.test(trimmed)) {
       const h = trimmed.replace(/^#{1,3}\s+/, "");

@@ -22,7 +22,7 @@ import { copyToClipboard, executeTool, generateAgentsMd, getGitBranch, isAllowed
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.15.4";
+const VERSION = "0.15.5";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
