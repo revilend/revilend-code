@@ -17,11 +17,11 @@ import {
   renderThemeGallery,
   startSpinner,
 } from "../src/ui.js";
-import { executeTool, generateAgentsMd, getGitBranch, isAllowedPlanFile, startLiveServer, TOOL_SCHEMAS } from "../src/tools.js";
+import { copyToClipboard, executeTool, generateAgentsMd, getGitBranch, isAllowedPlanFile, listProjectFiles, safeResolve, startLiveServer, TOOL_SCHEMAS } from "../src/tools.js";
 import { McpManager } from "../src/mcp.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.11.0";
+const VERSION = "0.12.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -42,17 +42,67 @@ const ASK_QUESTION_SCHEMA = {
 const CONFIG_DIR = path.join(os.homedir(), ".config", "revilend-code");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
 const SESSIONS_DIR = path.join(CONFIG_DIR, "sessions");
+const HISTORY_PATH = path.join(CONFIG_DIR, "history.json");
+
+function loadHistory() {
+  try {
+    if (fs.existsSync(HISTORY_PATH)) {
+      const arr = JSON.parse(fs.readFileSync(HISTORY_PATH, "utf8"));
+      return Array.isArray(arr) ? arr.filter((x) => typeof x === "string" && x.trim()).slice(0, 50) : [];
+    }
+  } catch {}
+  return [];
+}
+
+function pushHistory(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  try {
+    const cur = loadHistory().filter((x) => x !== clean);
+    cur.unshift(clean);
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(HISTORY_PATH, JSON.stringify(cur.slice(0, 50), null, 2), "utf8");
+  } catch {}
+}
+
+function expandFileMentions(root, text) {
+  const matches = [...String(text || "").matchAll(/@([A-Za-z0-9._/\-]+)/g)];
+  if (!matches.length) return { content: text, attached: [] };
+  const seen = new Set();
+  const blocks = [];
+  const attached = [];
+  for (const m of matches) {
+    const rel = m[1];
+    if (seen.has(rel) || attached.length >= 3) continue;
+    seen.add(rel);
+    try {
+      const target = safeResolve(root, rel);
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+        const body = fs.readFileSync(target, "utf8").slice(0, 4000);
+        blocks.push(`\n\n--- @${rel} ---\n${body}`);
+        attached.push(rel);
+      }
+    } catch {}
+  }
+  return { content: blocks.length ? text + blocks.join("") : text, attached };
+}
 
 function loadConfig() {
   try {
     if (fs.existsSync(CONFIG_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+      const provider = parsed.provider || "openrouter";
+      const apiKeys = parsed.apiKeys && typeof parsed.apiKeys === "object" ? { ...parsed.apiKeys } : {};
+      if (parsed.apiKey && !apiKeys[provider]) apiKeys[provider] = parsed.apiKey;
+      const favs = Array.isArray(parsed.favoriteModels) ? parsed.favoriteModels.filter((x) => typeof x === "string") : [];
       return {
-        provider: parsed.provider || "openrouter",
-        baseUrl: parsed.baseUrl || PROVIDERS[parsed.provider]?.baseUrl || PROVIDERS.openrouter.baseUrl,
-        model: parsed.model || PROVIDERS[parsed.provider]?.defaultModel || PROVIDERS.openrouter.defaultModel,
-        apiKey: parsed.apiKey || "",
-        theme: parsed.theme && THEMES[parsed.theme] ? parsed.theme : "amber",
+        provider,
+        baseUrl: parsed.baseUrl || PROVIDERS[provider]?.baseUrl || PROVIDERS.openrouter.baseUrl,
+        model: parsed.model || PROVIDERS[provider]?.defaultModel || PROVIDERS.openrouter.defaultModel,
+        apiKey: apiKeys[provider] || parsed.apiKey || "",
+        apiKeys,
+        favoriteModels: favs,
+        theme: parsed.theme && THEMES[parsed.theme] ? parsed.theme : "midnight",
       };
     }
   } catch {}
@@ -61,7 +111,9 @@ function loadConfig() {
     baseUrl: PROVIDERS.openrouter.baseUrl,
     model: PROVIDERS.openrouter.defaultModel,
     apiKey: "",
-    theme: "amber",
+    apiKeys: {},
+    favoriteModels: [],
+    theme: "midnight",
   };
 }
 
@@ -290,6 +342,21 @@ async function startInteractiveTui(cfg, root, opts) {
     getConfig: () => cfg,
     getShortCwd: () => shortCwd(activeRoot),
     getMcpCount: () => mcpSummary.online || countMcpServers(activeRoot),
+    getProjectFiles: () => listProjectFiles(activeRoot, 250),
+    listHistory: loadHistory,
+    toggleFavorite: (modelId) => {
+      if (!Array.isArray(cfg.favoriteModels)) cfg.favoriteModels = [];
+      const i = cfg.favoriteModels.indexOf(modelId);
+      let added = false;
+      if (i >= 0) cfg.favoriteModels.splice(i, 1);
+      else {
+        cfg.favoriteModels.unshift(modelId);
+        cfg.favoriteModels = cfg.favoriteModels.slice(0, 20);
+        added = true;
+      }
+      saveConfig(cfg);
+      return added;
+    },
     listSessions,
     deleteSessionById: (id) => {
       const ok = deleteSession(id);
@@ -326,10 +393,18 @@ async function startInteractiveTui(cfg, root, opts) {
       }
     },
     applyConnect: (draft) => {
+      if (!cfg.apiKeys || typeof cfg.apiKeys !== "object") cfg.apiKeys = {};
       cfg.provider = draft.provider;
       cfg.baseUrl = draft.baseUrl || PROVIDERS[draft.provider]?.baseUrl || "";
-      if (draft.apiKey) cfg.apiKey = draft.apiKey;
-      else if (draft.provider === "ollama" || draft.provider === "lmstudio") cfg.apiKey = "";
+      if (draft.apiKey) {
+        cfg.apiKeys[draft.provider] = draft.apiKey;
+        cfg.apiKey = draft.apiKey;
+      } else if (draft.provider === "ollama" || draft.provider === "lmstudio") {
+        cfg.apiKeys[draft.provider] = "";
+        cfg.apiKey = "";
+      } else {
+        cfg.apiKey = cfg.apiKeys[draft.provider] || "";
+      }
       if (!cfg.model || !PROVIDERS[draft.provider]?.curated?.includes(cfg.model)) {
         cfg.model = PROVIDERS[draft.provider]?.defaultModel || cfg.model;
       }
@@ -560,6 +635,74 @@ async function startInteractiveTui(cfg, root, opts) {
         }
         return;
       }
+      if (cmd === "/copy") {
+        const lastAi = [...tui.messages].reverse().find((x) => x.role === "assistant" && x.text);
+        if (!lastAi) {
+          tui.flash("Nusxalash uchun javob yo'q");
+          return;
+        }
+        let target = lastAi.text;
+        if (arg.toLowerCase() === "code") {
+          const blocks = [...lastAi.text.matchAll(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/g)];
+          if (!blocks.length) {
+            tui.flash("Oxirgi javobda kod bloki topilmadi");
+            return;
+          }
+          target = blocks[blocks.length - 1][1].trim();
+        }
+        const res = copyToClipboard(target);
+        if (res.ok) tui.flash(`Nusxalandi (${res.method})`);
+        else tui.addMessage({ role: "system", text: "Clipboard topilmadi (termux-api o'rnating)." });
+        return;
+      }
+      if (cmd === "/compact") {
+        const nonSys = apiMessages.slice(1);
+        if (nonSys.length <= 4) {
+          tui.flash("Chat hali qisqa — /compact shart emas");
+          return;
+        }
+        const beforeTok = Math.ceil(JSON.stringify(apiMessages).length / 4);
+        const keep = nonSys.slice(-4);
+        const older = nonSys.slice(0, -4);
+        const digestSrc = older
+          .map((m) => `${m.role.toUpperCase()}: ${String(m.content || "").replace(/\s+/g, " ").slice(0, 260)}`)
+          .join("\n")
+          .slice(0, 5000);
+        tui.startBusy("Kontekst siqilmoqda...");
+        let summary = "";
+        try {
+          const resp = await callChatCompletion(
+            cfg,
+            [
+              { role: "system", content: "Summarize this prior coding conversation into concise bullet points preserving decisions, edited file paths, and key facts. Reply in 4-8 bullets max." },
+              { role: "user", content: digestSrc },
+            ],
+            [],
+            { disableTools: true, maxRetries: 1 }
+          );
+          summary = String(resp.choices?.[0]?.message?.content || "").trim();
+        } catch {}
+        tui.stopBusy();
+        if (!summary) {
+          summary = older
+            .filter((m) => m.role === "user" && m.content)
+            .slice(-6)
+            .map((m) => `- ${String(m.content).replace(/\s+/g, " ").slice(0, 100)}`)
+            .join("\n");
+        }
+        apiMessages = [
+          apiMessages[0],
+          { role: "system", content: `Compact summary of earlier conversation:\n${summary}` },
+          ...keep,
+        ];
+        const afterTok = Math.ceil(JSON.stringify(apiMessages).length / 4);
+        sessionUsage.ctxTokens = afterTok;
+        tui.setUsage(sessionUsage);
+        autoSave();
+        tui.addMessage({ role: "system", text: `/compact: ${formatTokens(beforeTok)} → ${formatTokens(afterTok)} tok` });
+        tui.flash(`Siqildi: ${formatTokens(beforeTok)} → ${formatTokens(afterTok)}`);
+        return;
+      }
       tui.addMessage({ role: "system", text: `Noma'lum buyruq: ${cmd}. / yozib ro'yxatni ko'ring.` });
     },
     onPrompt: async (text, mode) => {
@@ -568,9 +711,14 @@ async function startInteractiveTui(cfg, root, opts) {
       undoStack.push(turnSnap);
       if (undoStack.length > 20) undoStack.shift();
       redoStack = [];
+      pushHistory(text);
+      const expanded = expandFileMentions(activeRoot, text);
       apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode) };
-      apiMessages.push({ role: "user", content: text });
+      apiMessages.push({ role: "user", content: expanded.content });
       tui.addMessage({ role: "user", text });
+      if (expanded.attached.length) {
+        tui.addMessage({ role: "tool", ok: true, text: `Biriktirildi: ${expanded.attached.join(", ")}` });
+      }
       tui.startBusy(`${prettifyModelName(cfg.model)} fikrlayapti...`);
 
       activeAbort = new AbortController();
@@ -615,6 +763,9 @@ async function startInteractiveTui(cfg, root, opts) {
                   tui.upsertMessage(replyId, { role: "assistant", text: accText });
                 }
               },
+              onRetry: (attempt, maxRetries, status, delayMs) => {
+                tui.busyLabel = `${status} band · ${(delayMs / 1000).toFixed(1)}s (${attempt}/${maxRetries})`;
+              },
             }
           );
 
@@ -642,8 +793,10 @@ async function startInteractiveTui(cfg, root, opts) {
           tui.setUsage(sessionUsage);
           if (accText.trim()) {
             const sec = (elapsedMs / 1000).toFixed(1);
-            const tps = (estOut / (elapsedMs / 1000)).toFixed(1);
-            tui.upsertMessage(replyId, { role: "assistant", text: accText.trim(), meta: `${sec}s · ${tps} tok/s` });
+            const decodeSec = Math.max(0.05, Number(data.decodeMs || elapsedMs) / 1000);
+            const tps = (estOut / decodeSec).toFixed(1);
+            const ttftPart = data.ttftMs ? ` · ttft ${(data.ttftMs / 1000).toFixed(1)}s` : "";
+            tui.upsertMessage(replyId, { role: "assistant", text: accText.trim(), meta: `${sec}s${ttftPart} · ${tps} tok/s` });
           }
 
           const calls = data.tool_calls || [];

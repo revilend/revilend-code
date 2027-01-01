@@ -107,13 +107,53 @@ export function guessContextLength(modelId) {
   return 128000;
 }
 
-export function resolveApiKey(cfg) {
-  if (cfg.apiKey && String(cfg.apiKey).trim()) return String(cfg.apiKey).trim();
-  const preset = PROVIDERS[cfg.provider];
+export function resolveApiKey(cfg, providerOverride) {
+  const pKey = providerOverride || cfg.provider;
+  if (cfg.apiKeys && typeof cfg.apiKeys === "object") {
+    const mapped = cfg.apiKeys[pKey];
+    if (mapped && String(mapped).trim()) return String(mapped).trim();
+  }
+  if (!providerOverride && cfg.apiKey && String(cfg.apiKey).trim()) {
+    return String(cfg.apiKey).trim();
+  }
+  const preset = PROVIDERS[pKey];
   if (preset && preset.envKey && process.env[preset.envKey]) {
     return process.env[preset.envKey].trim();
   }
   return "";
+}
+
+const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    const t = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener("abort", () => {
+        clearTimeout(t);
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+      }, { once: true });
+    }
+  });
+}
+
+async function fetchWithRetry(url, init, options = {}, onRetry = null) {
+  const maxRetries = options.maxRetries ?? 2;
+  let lastRes = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await fetch(url, init);
+    lastRes = res;
+    if (res.ok || !RETRYABLE_STATUS.has(res.status) || attempt === maxRetries) {
+      return res;
+    }
+    const retryAfter = Number(res.headers.get("retry-after") || 0);
+    const delayMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : (attempt === 0 ? 1200 : 2500);
+    try { await res.text(); } catch {}
+    if (onRetry) onRetry(attempt + 1, maxRetries, res.status, delayMs);
+    await sleepAbortable(delayMs, options.signal);
+  }
+  return lastRes;
 }
 
 export function maskApiKey(key) {
@@ -247,7 +287,7 @@ export async function fetchModels(cfg) {
   if (!baseUrl) return fallback;
 
   try {
-    const headers = { "User-Agent": "revilend-code/0.11.0" };
+    const headers = { "User-Agent": "revilend-code/0.12.0" };
     const apiKey = resolveApiKey(cfg);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -308,7 +348,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
 
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "revilend-code/0.11.0",
+    "User-Agent": "revilend-code/0.12.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -326,12 +366,12 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
     payload.tool_choice = "auto";
   }
 
-  const res = await fetch(`${baseUrl}/chat/completions`, {
+  const res = await fetchWithRetry(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers,
     body: JSON.stringify(payload),
     ...(options.signal ? { signal: options.signal } : {}),
-  });
+  }, options, options.onRetry || null);
 
   const text = await res.text();
   if (!res.ok) {
@@ -343,7 +383,7 @@ export async function callChatCompletion(cfg, messages, tools, options = {}) {
     if (res.status === 401) {
       throw new Error(`API kalit yaroqsiz (401: ${detail}). Yangi kalitni /connect orqali kiriting.`);
     }
-    throw new Error(`HTTP ${res.status}: ${detail}`);
+    throw new Error(res.status === 429 ? `HTTP 429 (band): ${detail} — /models dan boshqa modelni tanlang.` : `HTTP ${res.status}: ${detail}`);
   }
   return JSON.parse(text);
 }
@@ -362,7 +402,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   const headers = {
     "Content-Type": "application/json",
     "Accept": "text/event-stream",
-    "User-Agent": "revilend-code/0.11.0",
+    "User-Agent": "revilend-code/0.12.0",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (baseUrl.includes("openrouter.ai")) {
@@ -381,12 +421,13 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
     payload.tool_choice = "auto";
   }
 
-  const res = await fetch(`${baseUrl}/chat/completions`, {
+  const reqStartAt = Date.now();
+  const res = await fetchWithRetry(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers,
     body: JSON.stringify(payload),
     ...(options.signal ? { signal: options.signal } : {}),
-  });
+  }, options, callbacks.onRetry || null);
 
   if (!res.ok) {
     const text = await res.text();
@@ -398,7 +439,7 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
     if (res.status === 401) {
       throw new Error(`API kalit yaroqsiz (401: ${detail}). Yangi kalitni /connect orqali kiriting.`);
     }
-    throw new Error(`HTTP ${res.status}: ${detail}`);
+    throw new Error(res.status === 429 ? `HTTP 429 (band): ${detail} — /models dan boshqa modelni tanlang.` : `HTTP ${res.status}: ${detail}`);
   }
 
   const ct = String(res.headers.get("content-type") || "");
@@ -419,6 +460,8 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
   let reasoning = "";
   let usage = null;
   let inThinkTag = false;
+  let firstTokenAt = 0;
+  const markFirst = () => { if (!firstTokenAt) firstTokenAt = Date.now(); };
   const toolMap = new Map();
 
   const emitContentChunk = (txt) => {
@@ -479,10 +522,11 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
       if (!delta) continue;
       const rChunk = delta.reasoning_content || delta.reasoning || "";
       if (rChunk) {
+        markFirst();
         reasoning += rChunk;
         if (callbacks.onReasoning) callbacks.onReasoning(rChunk);
       }
-      if (delta.content) emitContentChunk(delta.content);
+      if (delta.content) { markFirst(); emitContentChunk(delta.content); }
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
           const idx = tc.index ?? 0;
@@ -498,10 +542,15 @@ export async function streamChatCompletion(cfg, messages, tools, options = {}, c
     }
   }
 
+  const doneAt = Date.now();
+  const ttftMs = firstTokenAt ? Math.max(1, firstTokenAt - reqStartAt) : Math.max(1, doneAt - reqStartAt);
+  const decodeMs = firstTokenAt ? Math.max(1, doneAt - firstTokenAt) : Math.max(1, doneAt - reqStartAt);
   return {
     content,
     reasoning,
     tool_calls: [...toolMap.values()],
     usage,
+    ttftMs,
+    decodeMs,
   };
 }

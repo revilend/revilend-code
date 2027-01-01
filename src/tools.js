@@ -444,3 +444,67 @@ export function startLiveServer(root, port, theme) {
     });
   });
 }
+
+export function listProjectFiles(root, max = 250) {
+  const rootAbs = path.resolve(root);
+  const out = [];
+  const walk = (dir, depth) => {
+    if (out.length >= max || depth > 5) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      if (out.length >= max) break;
+      if (IGNORED.has(e.name)) continue;
+      if (e.name.startsWith(".") && e.name !== ".github" && e.name !== ".recode" && e.name !== ".opencode") continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (e.isFile()) {
+        out.push(path.relative(rootAbs, full).replace(/\\/g, "/"));
+      }
+    }
+  };
+  walk(rootAbs, 0);
+  return out;
+}
+
+export function copyToClipboard(text) {
+  const str = String(text || "");
+  if (!str) return { ok: false, method: "empty" };
+  const tryCmd = (bin, args = []) => {
+    try {
+      const res = spawn(bin, args, { stdio: ["pipe", "ignore", "ignore"] });
+      res.on("error", () => {});
+      res.stdin.end(str);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const hasBin = (bin) => {
+    try {
+      execSync(`command -v ${bin}`, { stdio: "ignore", timeout: 1000 });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (hasBin("termux-clipboard-set") && tryCmd("termux-clipboard-set")) return { ok: true, method: "termux-clipboard-set" };
+  if (hasBin("wl-copy") && tryCmd("wl-copy")) return { ok: true, method: "wl-copy" };
+  if (hasBin("xclip") && tryCmd("xclip", ["-selection", "clipboard"])) return { ok: true, method: "xclip" };
+  if (hasBin("pbcopy") && tryCmd("pbcopy")) return { ok: true, method: "pbcopy" };
+  // OSC 52 fallback works in modern terminal emulators (including Termux)
+  try {
+    const b64 = Buffer.from(str, "utf8").toString("base64");
+    if (b64.length < 100000 && process.stdout.isTTY) {
+      process.stdout.write(`\x1b]52;c;${b64}\x07`);
+      return { ok: true, method: "osc52" };
+    }
+  } catch {}
+  return { ok: false, method: "none" };
+}

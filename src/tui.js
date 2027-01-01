@@ -149,6 +149,8 @@ export const SLASH_COMMANDS = [
   { cmd: "/connect", desc: "Provider & masked API key" },
   { cmd: "/agents", desc: "Switch mode (Build/Plan/Ask)" },
   { cmd: "/init", desc: "Generate AGENTS.md project map" },
+  { cmd: "/compact", desc: "Compress older chat context" },
+  { cmd: "/copy", desc: "Copy last reply (or /copy code)" },
   { cmd: "/undo", desc: "Undo last turn & restore files" },
   { cmd: "/redo", desc: "Redo last undone turn" },
   { cmd: "/new", desc: "New chat (auto-saves current)" },
@@ -235,6 +237,9 @@ export class FullScreenTUI {
     // Palette & modals
     this.paletteOpen = false;
     this.paletteIdx = 0;
+    this.fileMenuOpen = false;
+    this.fileMenuIdx = 0;
+    this.fileCache = null;
     this.modal = null; // { type, query, idx, items, step?, draft?, status? }
     this.confirmState = null; // { label, detail, resolve }
     this.modelCache = null;
@@ -365,6 +370,43 @@ export class FullScreenTUI {
     return SLASH_COMMANDS.filter((c) => c.desc.toLowerCase().includes(bare));
   }
 
+  getActiveMention() {
+    const m = String(this.input || "").match(/(?:^|\s)@([A-Za-z0-9._/\-]*)$/);
+    return m ? m[1] : null;
+  }
+
+  getFilteredFiles() {
+    const q = this.getActiveMention();
+    if (q === null) return [];
+    if (!this.fileCache) {
+      this.fileCache = this.handlers.getProjectFiles ? this.handlers.getProjectFiles() : [];
+    }
+    const low = q.toLowerCase();
+    const list = low
+      ? this.fileCache.filter((f) => f.toLowerCase().includes(low))
+      : this.fileCache;
+    return list.slice(0, 7);
+  }
+
+  syncInputPopups() {
+    this.paletteOpen = this.input.startsWith("/") && !this.input.includes(" ");
+    this.fileMenuOpen = !this.paletteOpen && this.getActiveMention() !== null;
+    if (this.fileMenuOpen) this.fileCache = this.handlers.getProjectFiles ? this.handlers.getProjectFiles() : [];
+  }
+
+  openHistoryModal() {
+    const hist = this.handlers.listHistory ? this.handlers.listHistory() : [];
+    this.modal = {
+      type: "history",
+      query: "",
+      idx: 0,
+      items: hist.map((text, i) => ({ id: String(i), title: text })),
+    };
+    this.paletteOpen = false;
+    this.fileMenuOpen = false;
+    this.render();
+  }
+
   openModelsModal() {
     const cfg = this.handlers.getConfig();
     const curated = (PROVIDERS[cfg.provider]?.curated || []).map((id) =>
@@ -403,7 +445,9 @@ export class FullScreenTUI {
     const hasGoogle = items.some((it) => it.bucket === "google");
     const nonGoogle = items.filter((it) => it.bucket !== "google");
     const pLabel = PROVIDERS[m.provider]?.label || m.provider || "Other";
+    const favs = new Set(this.handlers.getConfig().favoriteModels || []);
     const tabs = [{ id: "all", label: "All" }];
+    if (items.some((it) => favs.has(it.id))) tabs.push({ id: "fav", label: "★" });
     if (hasGoogle) tabs.push({ id: "google", label: "Google" });
     if (nonGoogle.length && hasGoogle) {
       tabs.push({ id: "other", label: m.provider === "openrouter" ? "OpenRouter" : pLabel });
@@ -479,7 +523,9 @@ export class FullScreenTUI {
     let base = this.modal.items || [];
     if (this.modal.type === "models") {
       const tab = this.modal.tab || "all";
-      if (tab === "google") base = base.filter((it) => it.bucket === "google");
+      const favs = new Set(this.handlers.getConfig().favoriteModels || []);
+      if (tab === "fav") base = base.filter((it) => favs.has(it.id));
+      else if (tab === "google") base = base.filter((it) => it.bucket === "google");
       else if (tab === "other") base = base.filter((it) => it.bucket !== "google");
       else if (tab === "free") base = base.filter((it) => it.free);
     }
@@ -497,14 +543,16 @@ export class FullScreenTUI {
       );
     }
     if (this.modal.type === "models") {
-      // Keep Google cleanly grouped together and separate from OpenRouter/other
+      // Keep starred models pinned first inside each group, Google separated from OpenRouter/other
+      const favSet = new Set(this.handlers.getConfig().favoriteModels || []);
       const g = [];
       const o = [];
       for (const it of base) {
         if (it.bucket === "google") g.push(it);
         else o.push(it);
       }
-      return [...g, ...o];
+      const pinSort = (arr) => arr.sort((a, b) => (favSet.has(b.id) ? 1 : 0) - (favSet.has(a.id) ? 1 : 0));
+      return [...pinSort(g), ...pinSort(o)];
     }
     return base;
   }
@@ -654,6 +702,11 @@ export class FullScreenTUI {
       this.flash(`Thoughts: ${this.thinkExpanded ? "expanded" : "collapsed"}`, 1600);
       return;
     }
+    // Ctrl+R opens prompt history
+    if (s === "\x12") {
+      this.openHistoryModal();
+      return;
+    }
     // Ctrl+L clears chat
     if (s === "\x0c") {
       this.handlers.clearChat();
@@ -661,6 +714,35 @@ export class FullScreenTUI {
       this.scrollOffset = 0;
       this.render();
       return;
+    }
+
+    // 5b. Navigation inside @file autocomplete popup
+    if (this.fileMenuOpen && this.getActiveMention() !== null) {
+      const flist = this.getFilteredFiles();
+      if (s === "\x1b[A" && flist.length) {
+        this.fileMenuIdx = (this.fileMenuIdx - 1 + flist.length) % flist.length;
+        this.render();
+        return;
+      }
+      if (s === "\x1b[B" && flist.length) {
+        this.fileMenuIdx = (this.fileMenuIdx + 1) % flist.length;
+        this.render();
+        return;
+      }
+      if ((s === "\t" || s === "\r" || s === "\n") && flist.length) {
+        const picked = flist[Math.min(this.fileMenuIdx, flist.length - 1)];
+        this.input = this.input.replace(/@([A-Za-z0-9._/\-]*)$/, `@${picked} `);
+        this.cursor = this.input.length;
+        this.fileMenuOpen = false;
+        this.fileMenuIdx = 0;
+        this.render();
+        return;
+      }
+      if (s === "\x1b") {
+        this.fileMenuOpen = false;
+        this.render();
+        return;
+      }
     }
 
     // 6. Navigation inside / palette
@@ -742,8 +824,9 @@ export class FullScreenTUI {
         this.input = this.input.slice(0, this.cursor - 1) + this.input.slice(this.cursor);
         this.cursor -= 1;
       }
-      this.paletteOpen = this.input.startsWith("/") && !this.input.includes(" ");
+      this.syncInputPopups();
       this.paletteIdx = 0;
+      this.fileMenuIdx = 0;
       this.render();
       return;
     }
@@ -765,8 +848,9 @@ export class FullScreenTUI {
     if (clean) {
       this.input = this.input.slice(0, this.cursor) + clean + this.input.slice(this.cursor);
       this.cursor += clean.length;
-      this.paletteOpen = this.input.startsWith("/") && !this.input.includes(" ");
+      this.syncInputPopups();
       this.paletteIdx = 0;
+      this.fileMenuIdx = 0;
       this.render();
     }
   }
@@ -824,6 +908,12 @@ export class FullScreenTUI {
     }
 
     const list = this.getModalFiltered();
+
+    if (m.type === "models" && s === "*" && list[m.idx]) {
+      const added = this.handlers.toggleFavorite ? this.handlers.toggleFavorite(list[m.idx].id) : false;
+      this.flash(`${added ? "★" : "☆"} ${list[m.idx].displayName || list[m.idx].id}`, 1600);
+      return;
+    }
 
     if (m.type === "models" && (s === "\x1b[D" || s === "\x1b[C" || s === "\t")) {
       const tabs = this.getModelTabs();
@@ -887,6 +977,14 @@ export class FullScreenTUI {
         } else {
           m.step = "apiKey";
         }
+        this.render();
+        return;
+      }
+      if (m.type === "history" && list[m.idx]) {
+        this.input = list[m.idx].title || "";
+        this.cursor = this.input.length;
+        this.syncInputPopups();
+        this.modal = null;
         this.render();
         return;
       }
@@ -1063,6 +1161,27 @@ export class FullScreenTUI {
     return out;
   }
 
+  buildFileMenuLines(cols, theme) {
+    const list = this.getFilteredFiles();
+    const w = Math.max(28, cols - 2);
+    const out = [];
+    if (!list.length) {
+      out.push(` ${theme.sub}@ fayl topilmadi${RST}`);
+      return out;
+    }
+    list.forEach((fp, i) => {
+      const isSel = i === Math.min(this.fileMenuIdx, list.length - 1);
+      const shown = padPlain(`@${truncPlain(fp, w - 5)}`, Math.max(10, w - 3));
+      if (isSel) {
+        const rb = theme.rowSelBg || theme.surfaceHi;
+        out.push(` ${rb}${theme.primary}▎${BOLD}${theme.text} ${shown}${RST} `);
+      } else {
+        out.push(` ${theme.surface}${theme.accent}  ${shown}${RST} `);
+      }
+    });
+    return out;
+  }
+
   buildChatLines(cols, theme, maxHeight) {
     const boxW = Math.max(28, cols - 2);
     const textW = Math.max(18, boxW - 4);
@@ -1172,7 +1291,11 @@ export class FullScreenTUI {
         ["Ctrl+P", "Open command palette"],
         ["Ctrl+L", "Clear chat history"],
         ["Ctrl+C", "Cancel modal / exit"],
-        ["/models", "Search & tabs (←→/Tab)"],
+        ["@file", "Attach project file"],
+        ["Ctrl+R", "Search prompt history"],
+        ["/compact", "Compress chat context"],
+        ["/copy", "Copy reply (/copy code)"],
+        ["/models", "Tabs ←→ · * star model"],
         ["/themes", "Live preview 7 themes"],
         ["/connect", "Provider & masked key"],
       ];
@@ -1203,6 +1326,7 @@ export class FullScreenTUI {
       themes: "Select theme",
       connect: "Connect provider",
       sessions: "Saved sessions",
+      history: "Prompt history",
     };
     const list = this.getModalFiltered();
     const title = titleMap[m.type] || "Menu";
@@ -1266,7 +1390,8 @@ export class FullScreenTUI {
           }
           const it = vr.it;
           const isSel = vr.idx === m.idx;
-          const display = it.displayName || prettifyModelName(it.id);
+          const isFav = (this.handlers.getConfig().favoriteModels || []).includes(it.id);
+          const display = `${isFav ? "★ " : ""}${it.displayName || prettifyModelName(it.id)}`;
           const ctxShort = it.contextLength ? formatTokens(it.contextLength).padStart(4, " ") : "    ";
           const freeVis = 6; // fixed column for crisp alignment
           const rightVis = 5 + freeVis; // "128K " + " FREE "
@@ -1298,7 +1423,7 @@ export class FullScreenTUI {
         box.push(row(`${theme.border}${"─".repeat(inner)}${RST}`));
         box.push(row(`${DIM}${theme.sub}${rawSlug}${RST}${" ".repeat(inspGap)}${cur.bucket === "google" ? (theme.vendorGoogle || theme.accent) : (theme.vendorOpenRouter || theme.primarySoft)}${vTag}${RST}`));
       }
-      box.push(row(`${theme.sub}${truncPlain("←→/tab filter · ↑↓ move · enter select", inner)}${RST}`));
+      box.push(row(`${theme.sub}${truncPlain("←→/tab tab · * star · enter select", inner)}${RST}`));
       box.push(botBorder);
       return box;
     }
@@ -1329,7 +1454,11 @@ export class FullScreenTUI {
           }
           return;
         } else if (m.type === "connect") {
-          label = padPlain(`${it.label || it.id} · ${it.note}`, inner - 2);
+          const hasKey = Boolean((this.handlers.getConfig().apiKeys || {})[it.id]);
+          const mark = hasKey ? "● " : "  ";
+          label = padPlain(`${mark}${it.label || it.id} · ${it.note}`, inner - 2);
+        } else if (m.type === "history") {
+          label = padPlain(truncPlain(it.title || "", inner - 2), inner - 2);
         } else if (m.type === "sessions") {
           const meta = `${it.count || 0}msg`;
           const maxTitle = Math.max(8, inner - meta.length - 3);
@@ -1378,7 +1507,7 @@ export class FullScreenTUI {
     const composer = this.buildComposerLines(cols, theme);
     const palette = this.paletteOpen || (this.input.startsWith("/") && !this.input.includes(" "))
       ? this.buildPaletteLines(cols, theme)
-      : [];
+      : (this.fileMenuOpen && this.getActiveMention() !== null ? this.buildFileMenuLines(cols, theme) : []);
 
     const confirmRows = this.confirmState
       ? [
