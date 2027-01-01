@@ -1,7 +1,5 @@
 # revilend-code (`rc`)
 
-![revilend-code demo](./demo.gif)
-
 Zero-dependency, OpenCode-style full-screen TUI AI coding agent built for **Android Termux** and desktop terminals.
 
 [![npm version](https://img.shields.io/npm/v/revilend-code.svg)](https://www.npmjs.com/package/revilend-code)
@@ -79,7 +77,7 @@ rc
 
 MIT — [REVILEND Studios](https://revilend.uz)
 
-## What's New in v0.14.0
+## What's New in v0.15.0
 
 - **`RECODE.md` Project Memory** — Automatically loaded into the system prompt alongside `AGENTS.md`.
 - **`/resume [name]`** — Instantly reopen your latest (or matching) saved session.

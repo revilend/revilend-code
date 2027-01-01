@@ -265,7 +265,12 @@ export class FullScreenTUI {
     this.confirmState = null; // { label, detail, resolve }
     this.modelCache = null;
     this.scrollOffset = 0;
-    this.resizeHandler = () => this.render();
+    this._resizeTimer = null;
+    this.resizeHandler = () => {
+      if (this._resizeTimer) clearTimeout(this._resizeTimer);
+      this.render();
+      this._resizeTimer = setTimeout(() => { this._resizeTimer = null; this.render(); }, 120);
+    };
     this.dataHandler = (buf) => this.onKey(buf);
     this.statusFlash = "";
     this.lastEscAt = 0;
@@ -360,6 +365,7 @@ export class FullScreenTUI {
     process.stdin.resume();
     process.stdin.on("data", this.dataHandler);
     process.stdout.on("resize", this.resizeHandler);
+    process.on("SIGWINCH", this.resizeHandler);
     this.render();
   }
 
@@ -368,7 +374,9 @@ export class FullScreenTUI {
     this.active = false;
     if (this.busyTimer) clearInterval(this.busyTimer);
     if (this.statusFlashTimer) clearTimeout(this.statusFlashTimer);
+    if (this._resizeTimer) clearTimeout(this._resizeTimer);
     process.stdout.removeListener("resize", this.resizeHandler);
+    process.removeListener("SIGWINCH", this.resizeHandler);
     process.stdin.removeListener("data", this.dataHandler);
     if (process.stdin.isTTY) {
       try {
@@ -1608,7 +1616,7 @@ export class FullScreenTUI {
     }
 
     // Repaint entire alternate screen cleanly in one write (zero flicker)
-    const out = "\x1b[H\x1b[2J" + frame.slice(0, rows).map((l) => l + "\x1b[K").join("\n");
+    const out = "\x1b[H\x1b[2J\x1b[3J" + frame.slice(0, rows).map((l) => l + "\x1b[K").join("\n");
     process.stdout.write(out);
   }
 }
