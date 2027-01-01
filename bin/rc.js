@@ -21,9 +21,10 @@ import {
 import { copyToClipboard, executeTool, generateAgentsMd, getGitBranch, isAllowedPlanFile, listProjectFiles, safeResolve, startLiveServer, TOOL_SCHEMAS } from "../src/tools.js";
 import { McpManager } from "../src/mcp.js";
 import { repairToolName, parseAndRepairArgs, isContextOverflowError, estimateContextBreakdown, pruneOldToolOutputs, compactMessagesSafe } from "../src/repair.js";
+import { EXECUTE_SCHEMA, SUBAGENT_SCHEMA, buildCompactMcpCatalog, runCodeMode, runSubagent } from "../src/codemode.js";
 import { FullScreenTUI, formatCost, formatTokens } from "../src/tui.js";
 
-const VERSION = "0.17.1";
+const VERSION = "0.18.0";
 
 const ASK_QUESTION_SCHEMA = {
   type: "function",
@@ -679,6 +680,17 @@ async function startInteractiveTui(cfg, root, opts) {
         else tui.addMessage({ role: "system", text: "Clipboard topilmadi (termux-api o'rnating)." });
         return;
       }
+      if (cmd === "/codemode") {
+        const sub = arg.trim().toLowerCase();
+        if (sub === "on") cfg.codemode = true;
+        else if (sub === "off") cfg.codemode = false;
+        else cfg.codemode = !cfg.codemode;
+        saveConfig(cfg);
+        const modeTxt = cfg.codemode ? "ON (ixcham MCP katalog -> execute)" : "OFF (to'liq MCP sxemalar)";
+        tui.addMessage({ role: "system", text: `/codemode → ${modeTxt}` });
+        tui.flash(`Code Mode: ${cfg.codemode ? "ON" : "OFF"}`);
+        return;
+      }
       if (cmd === "/context") {
         const mcpTools = mcp.getToolSchemas();
         const bd = estimateContextBreakdown(apiMessages, TOOL_SCHEMAS, mcpTools);
@@ -1265,7 +1277,8 @@ async function startInteractiveTui(cfg, root, opts) {
       redoStack = [];
       pushHistory(text);
       const expanded = expandFileMentions(activeRoot, text);
-      apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode, cfg.lang) };
+      const mcpCatalog = cfg.codemode ? buildCompactMcpCatalog(mcp.getToolSchemas()) : "";
+      apiMessages[0] = { role: "system", content: buildSystemPrompt(activeRoot, mode, cfg.lang) + (mcpCatalog ? `\n\n${mcpCatalog}` : "") };
       apiMessages.push({ role: "user", content: expanded.content });
       tui.addMessage({ role: "user", text });
       if (expanded.attached.length) {
@@ -1285,7 +1298,7 @@ async function startInteractiveTui(cfg, root, opts) {
         for (let step = 0; step < maxSteps; step++) {
           if (signal.aborted) break;
           if (apiMessages.length > 14) pruneOldToolOutputs(apiMessages, 6, 360);
-          const allTools = [...TOOL_SCHEMAS, ASK_QUESTION_SCHEMA, ...mcp.getToolSchemas()];
+          const allTools = [...TOOL_SCHEMAS, ASK_QUESTION_SCHEMA, EXECUTE_SCHEMA, SUBAGENT_SCHEMA, ...(cfg.codemode ? [] : mcp.getToolSchemas())];
           const stepStartAt = Date.now();
           let thinkStartAt = 0;
           let thinkEndAt = 0;
@@ -1408,7 +1421,7 @@ async function startInteractiveTui(cfg, root, opts) {
           for (const tc of calls) {
             if (signal.aborted) break;
             const rawName = tc.function.name;
-            const hasKnownTool = (n) => n === "ask_question" || mcp.hasTool(n) || TOOL_SCHEMAS.some((s) => s.function?.name === n);
+            const hasKnownTool = (n) => n === "ask_question" || n === "execute" || n === "run_subagent" || mcp.hasTool(n) || TOOL_SCHEMAS.some((s) => s.function?.name === n);
             const resolved = repairToolName(rawName, hasKnownTool);
             const name = resolved.name;
             const matchedSchema = allTools.find((s) => s.function?.name === name) || null;
@@ -1436,6 +1449,65 @@ async function startInteractiveTui(cfg, root, opts) {
                 content: picked ? `User selected: ${picked}` : "User dismissed the question.",
               });
               tui.startBusy("Davom etilmoqda...");
+              continue;
+            }
+
+            if (name === "execute") {
+              tui.addMessage({ role: "code", title: "execute · codemode", text: String(parsedArgs.code || "") });
+              const cmRes = await runCodeMode(parsedArgs.code || "", {
+                callTool: async (tName, tArgs) => {
+                  const raw = typeof tArgs === "string" ? tArgs : JSON.stringify(tArgs || {});
+                  if (mcp.hasTool(tName)) return await mcp.callTool(tName, raw);
+                  return await executeTool(tName, raw, {
+                    root: activeRoot,
+                    planMode: mode === "plan",
+                    autoYes: true,
+                    theme: getTheme(cfg.theme),
+                    askConfirm: async () => true,
+                    onBeforeWrite: (info) => {
+                      if (!touchedTargets.has(info.target)) {
+                        touchedTargets.add(info.target);
+                        turnSnap.fileChanges.push({
+                          target: info.target,
+                          relPath: info.relPath,
+                          existed: info.existed,
+                          prevContent: info.prevContent,
+                        });
+                      }
+                    },
+                  });
+                },
+                listTools: () => [
+                  ...TOOL_SCHEMAS.map((s) => ({ name: s.function.name, desc: String(s.function.description || "").slice(0, 80) })),
+                  ...mcp.getToolSchemas().map((s) => ({ name: s.function.name, desc: String(s.function.description || "").slice(0, 80) })),
+                ],
+              });
+              const shortCm = String(cmRes).replace(/\s+/g, " ").slice(0, 70);
+              tui.addMessage({ role: "tool", ok: !String(cmRes).startsWith("ERROR"), text: `execute → ${shortCm}` });
+              apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(cmRes).slice(0, 6000) });
+              continue;
+            }
+
+            if (name === "run_subagent") {
+              tui.busyLabel = "Sub-agent ishlayapti...";
+              const saRes = await runSubagent({
+                task: parsedArgs.task || "",
+                cfg,
+                callChatCompletion,
+                toolSchemas: TOOL_SCHEMAS,
+                executeReadOnlyTool: async (tName, tArgs) =>
+                  executeTool(tName, tArgs, {
+                    root: activeRoot,
+                    planMode: true,
+                    autoYes: true,
+                    theme: getTheme(cfg.theme),
+                    askConfirm: async () => false,
+                  }),
+                signal,
+              });
+              const shortSa = String(saRes).replace(/\s+/g, " ").slice(0, 70);
+              tui.addMessage({ role: "tool", ok: !String(saRes).startsWith("ERROR"), text: `subagent → ${shortSa}` });
+              apiMessages.push({ role: "tool", tool_call_id: tc.id, content: String(saRes).slice(0, 4000) });
               continue;
             }
 
