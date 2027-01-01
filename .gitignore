@@ -4,3 +4,4 @@ config.json
 .revilend/
 .DS_Store
 *.log
+recode-export-*.md
